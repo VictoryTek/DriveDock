@@ -15,8 +15,8 @@ in
 
     # DriveDock's local drive mount/unmount and fstab persistence goes through
     # UDisks2 D-Bus (Polkit-gated); its network share *discovery* goes through GVfs.
-    # Both are hard runtime dependencies of the design (see the Phase 1 spec's
-    # risk 1) - not optional extras.
+    # Both are hard runtime dependencies of the design - not optional
+    # extras.
     services.udisks2.enable = true;
     services.gvfs.enable = true;
 

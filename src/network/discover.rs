@@ -133,8 +133,8 @@ async fn enumerate_children(dir: &gio::File) -> Result<Vec<gio::FileInfo>> {
     Ok(infos)
 }
 
-// Kept for interface stability with the pre-privileged-mount design (unchanged per
-// the Phase 1 spec §3.3) even though `scan_network_shares` no longer merges in
+// Kept for interface stability with the pre-privileged-mount design
+// even though `scan_network_shares` no longer merges in
 // `gio::VolumeMonitor::mounts()` - retained as a small, independently-tested pure
 // helper in case discovery needs to filter a raw URI list again in the future.
 #[allow(dead_code)]

@@ -2,8 +2,8 @@
 # Preflight validation for DriveDock.
 #
 # Runs cargo check, cargo build, and cargo test only. Never invokes
-# `flatpak install`, `flatpak-builder --install`, or any command that
-# mutates system state (see CLAUDE.md FORBIDDEN COMMANDS).
+# any command that mutates system state (see AGENTS.md
+# "Forbidden commands").
 #
 # On NixOS/Nix systems where GTK4/libadwaita pkg-config files aren't on
 # the default PATH, falls back to a read-only `nix-shell` to provide
