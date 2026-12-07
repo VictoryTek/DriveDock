@@ -5,8 +5,7 @@ use std::path::Path;
 
 use crate::udisks::Udisks;
 
-/// Detected host OS, relevant to "permanently dock" persistence semantics (see §3.4
-/// of the Phase 1 spec: NixOS regenerates `/etc/fstab` wholesale on every
+/// Detected host OS, relevant to "permanently dock" persistence semantics (NixOS regenerates `/etc/fstab` wholesale on every
 /// `nixos-rebuild`, so a UDisks2 fstab write alone does not survive it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -35,7 +34,7 @@ pub struct DockResult {
 /// `RemoveConfigurationItem` fstab write, which survives a plain reboot. On NixOS,
 /// enabling additionally returns guidance for making the mount durable across a
 /// future `nixos-rebuild` (a materially different, weaker guarantee than on
-/// non-NixOS - this asymmetry is surfaced in the returned message, per spec §7a).
+/// non-NixOS - this asymmetry is surfaced in the returned message).
 pub async fn set_permanent_dock(
     udisks: &Udisks,
     object: &udisks2::Object,

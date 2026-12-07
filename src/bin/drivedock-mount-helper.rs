@@ -1,8 +1,7 @@
 //! DriveDock's privileged mount helper.
 //!
 //! Invoked exclusively as `pkexec <libexec-path>/drivedock-mount-helper <subcommand>`
-//! by the unprivileged GUI process (`crate::network::mount`), per the Phase 1 spec
-//! (`.github/docs/subagent_docs/network-mount-privileged_spec.md` §3.4). Root-executed
+//! by the unprivileged GUI process (`crate::network::mount`). Root-executed
 //! only via Polkit - kept deliberately minimal (no GTK/gio/glib dependency at all) to
 //! keep the privileged attack surface small and auditable.
 //!
@@ -24,7 +23,7 @@
 //! below. The privileged I/O itself (mkdir, file writes as root, `flock`, `mount(2)`
 //! via `mount.cifs`/`mount.nfs`, atomic `rename()`) cannot be exercised via `cargo
 //! test` (needs root + a real mountable target) - this is a documented testing
-//! boundary, not a defect (see Phase 1 spec §7 risk 5).
+//! boundary, not a defect.
 
 use serde::Deserialize;
 use std::ffi::OsStr;
@@ -43,7 +42,7 @@ const MOUNT_BASE: &str = "/mnt";
 
 /// Root-owned candidate directories searched (in order) for `mount.cifs`/`mount.nfs`/
 /// `umount`, instead of the caller's inherited `$PATH` (which a local user could
-/// influence) - see Phase 1 spec §3.4/§7 risk 2/6.
+/// influence).
 const BIN_CANDIDATE_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/sbin", "/sbin"];
 
 const CREDENTIALS_DIR: &str = "/etc/drivedock/credentials";
@@ -385,7 +384,7 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
 
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
-/// `_netdev` is always included, mandatory per spec (without it, systemd's fstab
+/// `_netdev` is always included, and is mandatory (without it, systemd's fstab
 /// generator does not order the mount after network availability).
 fn build_fstab_line(
     source: &str,

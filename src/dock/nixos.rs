@@ -5,7 +5,7 @@
 //! `crate::dock::fstab`) survives a plain reboot but is silently wiped on the next
 //! rebuild. DriveDock cannot durably persist a mount across a rebuild from a running
 //! GUI app; the technically honest behavior is to say so and hand the user the exact
-//! declarative config snippet to add themselves (per Phase 1 spec §3.4 / §7a).
+//! declarative config snippet to add themselves.
 
 /// Build the user-facing guidance message shown in the Status section after enabling
 /// "permanently dock" on NixOS. Distinct in wording from the non-NixOS message

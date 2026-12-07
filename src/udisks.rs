@@ -8,8 +8,8 @@
 //!
 //! Network shares are handled separately: discovery via GVfs
 //! (`crate::network::discover`), mount/unmount/persist via the privileged helper
-//! (`crate::network::mount`) - see the Phase 1 specs for why UDisks2's `Filesystem`
-//! interface only applies to local block devices.
+//! (`crate::network::mount`), because UDisks2's `Filesystem` interface only applies to
+//! local block devices.
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ impl Udisks {
     ///
     /// Prefers matching by filesystem UUID (stable across device renumbering), and
     /// falls back to matching the raw device path (e.g. "/dev/sdb1") against each
-    /// block object's `Device` property when no UUID is available - per spec risk 5.
+    /// block object's `Device` property when no UUID is available.
     pub async fn find_block_object(
         &self,
         unix_device: &str,
