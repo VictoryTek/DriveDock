@@ -14,7 +14,7 @@ cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || exit 0
 [ -z "$(git status --porcelain 2>/dev/null)" ] && exit 0
 
 # The verify command cannot run on this machine: skip with a note instead of failing every turn.
-if ! { command -v cargo && { { command -v pkg-config && pkg-config --exists gtk4 libadwaita glib-2.0; } || command -v nix-shell; }; } >/dev/null 2>&1; then
+if ! { command -v cargo && { { command -v pkg-config && pkg-config --exists gtk4 libadwaita-1 glib-2.0; } || command -v nix-shell; }; } >/dev/null 2>&1; then
   echo "skipping verify: cargo, or GTK4/libadwaita libraries and nix-shell, not found; this project builds on Linux only" >&2
   exit 0
 fi

@@ -18,7 +18,7 @@ run() {
     "$@"
 }
 
-if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4 libadwaita glib-2.0 2>/dev/null; then
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4 libadwaita-1 glib-2.0 2>/dev/null; then
     RUNNER=(run)
 else
     echo "GTK4/libadwaita pkg-config files not found natively — using nix-shell"

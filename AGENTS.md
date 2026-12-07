@@ -34,7 +34,7 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
 
 - Scope is narrow: list local drives and network shares, dock (mount), undock (unmount), "permanently dock". Nothing else.
 - Discover network shares through GVfs/GIO (`network:///`); do not reimplement Avahi/smbclient/showmount scanning.
-- Local drives mount, unmount, and persist through UDisks2 D-Bus (`Block.AddConfigurationItem`), not raw file edits.
+- Local drives go through UDisks2 D-Bus, not raw file edits: `Filesystem.Mount`/`Unmount`, and `Block.AddConfigurationItem`/`RemoveConfigurationItem` to persist.
 - Network shares are real kernel `cifs`/`nfs` mounts at `/mnt/<share-name>`, done by the helper. Do not add privileged paths that bypass Polkit.
 - The helper runs as root: keep it free of GTK/gio/glib, treat every request field as untrusted, and never take binaries from the caller's `$PATH`.
 - Credentials go in root-only files under `/etc/drivedock/credentials/`, never in `/etc/fstab` or the Nix store.
