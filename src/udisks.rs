@@ -34,7 +34,7 @@ impl Udisks {
     ///
     /// Prefers matching by filesystem UUID (stable across device renumbering), and
     /// falls back to matching the raw device path (e.g. "/dev/sdb1") against each
-    /// block object's `Device` property when no UUID is available - per spec risk 5.
+    /// block object's `Device` property when no UUID is available.
     pub async fn find_block_object(
         &self,
         unix_device: &str,

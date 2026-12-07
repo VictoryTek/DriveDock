@@ -384,7 +384,7 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
 
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
-/// `_netdev` is always included, mandatory per spec (without it, systemd's fstab
+/// `_netdev` is always included, and is mandatory (without it, systemd's fstab
 /// generator does not order the mount after network availability).
 fn build_fstab_line(
     source: &str,
