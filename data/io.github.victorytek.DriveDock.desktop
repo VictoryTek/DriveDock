@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DriveDock
+Comment=Mount local drives and network shares
+Exec=drivedock
+Icon=io.github.victorytek.DriveDock
+Terminal=false
+Categories=System;Filesystem;GTK;
+Keywords=drive;disk;mount;share;network;smb;nfs;
+StartupNotify=true

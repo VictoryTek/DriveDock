@@ -68,9 +68,15 @@ rustPlatform.buildRustPackage {
     mv $out/bin/drivedock-mount-helper $out/libexec/drivedock/drivedock-mount-helper
 
     mkdir -p $out/share/polkit-1/actions
-    substitute ${../data/polkit/org.example.DriveDock.mount-helper.policy.in} \
-      $out/share/polkit-1/actions/org.example.DriveDock.mount-helper.policy \
+    substitute ${../data/polkit/io.github.victorytek.DriveDock.policy.in} \
+      $out/share/polkit-1/actions/io.github.victorytek.DriveDock.policy \
       --replace '@HELPER_PATH@' "$out/libexec/drivedock/drivedock-mount-helper"
+
+    # Menu entry and icon. Both file names must equal the application ID in src/main.rs.
+    install -Dm444 -t $out/share/applications \
+      data/io.github.victorytek.DriveDock.desktop
+    install -Dm444 -t $out/share/icons/hicolor/512x512/apps \
+      data/icons/hicolor/512x512/apps/io.github.victorytek.DriveDock.png
   '';
 
   meta = with lib; {

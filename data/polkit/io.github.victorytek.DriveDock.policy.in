@@ -2,7 +2,7 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/software/polkit/policyconfig.dtd">
 <policyconfig>
-  <action id="org.example.DriveDock.mount-network-share">
+  <action id="io.github.victorytek.DriveDock.mount-network-share">
     <description>Mount or persist a network share system-wide</description>
     <message>Authentication is required to mount a network share for all users</message>
     <defaults>
