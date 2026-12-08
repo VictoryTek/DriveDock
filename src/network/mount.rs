@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::dock::{self, DockResult, Os};
+use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
 
@@ -342,27 +342,16 @@ pub async fn set_persistent(
 
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
-    let slug = slugify(&share.display_name);
-    let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
-    let message = match (dock::detect_os(), enable) {
-        (Os::NixOs, true) => dock::nixos::network_config_snippet_message(
+    let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
+        let slug = slugify(&share.display_name);
+        let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
+        dock::nixos::network_config_snippet_message(
             &mount_point,
             &source,
             fs_type,
             &credentials_path,
-        ),
-        (Os::NixOs, false) => format!(
-            "\"{mount_point}\" will no longer mount automatically after a plain reboot. \
-             If you added a `fileSystems.\"{mount_point}\"` block to your NixOS configuration, \
-             remove it there too and run nixos-rebuild for the change to fully take effect."
-        ),
-        (Os::OtherLinux, true) => format!(
-            "\"{mount_point}\" will now mount automatically at boot (fstab entry added)."
-        ),
-        (Os::OtherLinux, false) => format!(
-            "\"{mount_point}\" will no longer mount automatically at boot (fstab entry removed)."
-        ),
-    };
+        )
+    });
 
     Ok(DockResult { message })
 }

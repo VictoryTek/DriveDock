@@ -9,7 +9,7 @@
 
 /// Build the user-facing guidance message shown in the Status section after enabling
 /// "permanently dock" on NixOS. Distinct in wording from the non-NixOS message
-/// (`crate::dock::set_permanent_dock`) - this asymmetry must be visible in the UI
+/// (`crate::dock::status_message`) - this asymmetry must be visible in the UI
 /// copy itself, not just code comments.
 pub fn config_snippet_message(
     mount_point: &str,
