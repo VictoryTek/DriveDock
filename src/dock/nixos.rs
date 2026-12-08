@@ -63,7 +63,7 @@ pub fn network_config_snippet_message(
         "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
          /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
          future rebuild, add this to your NixOS configuration:\n\n\
-         fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ \"credentials={credentials_path}\" \"_netdev\" ];\n}};"
+         fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ \"credentials={credentials_path}\" \"_netdev\" \"nosuid\" \"nodev\" ];\n}};"
     )
 }
 
@@ -94,7 +94,7 @@ mod tests {
         assert!(msg.contains("/mnt/media-fileserver"));
         assert!(msg.contains("//fileserver/media"));
         assert!(msg.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
-        assert!(msg.contains("_netdev"));
+        assert!(msg.contains(r#""_netdev" "nosuid" "nodev" ];"#));
         assert!(msg.contains("fileSystems"));
     }
 

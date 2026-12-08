@@ -308,7 +308,8 @@ pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
 /// Toggle "permanently dock" for a network share: writes (or removes) a tagged
 /// `/etc/fstab` entry via the privileged helper's `persist`/`unpersist`
 /// subcommand. `_netdev` is always included by the helper, so the entry mounts
-/// automatically at boot without any DriveDock-side re-mount machinery. On NixOS,
+/// automatically at boot without any DriveDock-side re-mount machinery, and so are
+/// `nosuid,nodev`. On NixOS,
 /// also returns the `fileSystems` config-snippet guidance (mirroring
 /// `dock::set_permanent_dock` for local drives), since `/etc/fstab` is regenerated
 /// wholesale on every `nixos-rebuild`.
