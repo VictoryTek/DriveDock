@@ -142,7 +142,7 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     let binary = match request.fs_type.as_str() {
         "cifs" => resolve_binary("mount.cifs")?,
         "nfs" | "nfs4" => resolve_binary("mount.nfs")?,
-        other => return Err(format!("unsupported fs_type '{other}' (expected cifs|nfs)")),
+        other => return Err(format!("unsupported fs_type '{other}' (expected cifs|nfs|nfs4)")),
     };
 
     let mut cmd = Command::new(binary);
@@ -312,8 +312,8 @@ fn slugify(name: &str) -> String {
         .collect()
 }
 
-/// Check every request field before any subcommand acts on it. All fields are
-/// untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
+/// Check the request fields before any subcommand acts on them (`share_name` is
+/// reduced by `slugify` instead). All fields are untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
 /// root-executed mount binary.
 fn validate_request(request: &Request) -> Result<(), String> {
     validate_mount_point(&request.mount_point)
@@ -376,6 +376,11 @@ fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
     {
         return Err("must not contain whitespace, control characters or '\\'".to_string());
     }
+    // mount.cifs pastes the share path into its comma-separated option string, so a
+    // comma there would add options that bypass the allow-list.
+    if fs_type == "cifs" && source.contains(',') {
+        return Err("cifs source must not contain ','".to_string());
+    }
 
     let host = if fs_type == "cifs" {
         source
@@ -385,7 +390,7 @@ fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
         source.split_once(":/").map(|(host, _)| host)
     };
     match host {
-        Some(host) if !host.is_empty() && !host.starts_with(['-', '/']) => Ok(()),
+        Some(host) if !host.is_empty() && !host.starts_with(['-', '/', '#']) => Ok(()),
         _ => Err("expected //host/share (cifs) or host:/export (nfs)".to_string()),
     }
 }
@@ -697,7 +702,7 @@ mod tests {
             }
             assert_eq!(validate_request(&request), Ok(()), "{fs_type}");
         }
-        for fs_type in ["", "ext4", "cifs ", "cifs\n/dev/sda1 / ext4 defaults 0 0"] {
+        for fs_type in ["", "ext4", "cifs ", "cifs\t", "cifs\0", "cifs\n/dev/sda1 / ext4 defaults 0 0"] {
             let mut request = cifs_request();
             request.fs_type = fs_type.to_string();
             assert!(validate_request(&request).is_err(), "{fs_type:?}");
@@ -733,6 +738,9 @@ mod tests {
             ("nfs", ":/export"),
             ("nfs", "fileserver"),
             ("nfs", "-v:/export"),
+            ("nfs", "#fileserver:/export"),
+            ("cifs", "//fileserver/media,sec=none"),
+            ("cifs", "//fileserver,guest/media"),
         ];
         for (fs_type, source) in rejected {
             let mut request = cifs_request();
@@ -771,6 +779,8 @@ mod tests {
             "file_mode=0999",
             "ro,",
             "ro, rw",
+            "ro\t",
+            "uid=1000\0",
             "ro\n/dev/sda1 / ext4 defaults 0 0",
         ];
         for options in rejected {
