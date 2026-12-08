@@ -193,8 +193,10 @@ async fn query_fs_stats(root: &gio::File) -> (Option<u64>, Option<u64>) {
 /// here (to gate the "Dock/Undock" UI affordance) and in `crate::system::unmount`.
 pub fn is_critical_mount(mount_point: &std::path::Path) -> bool {
     let critical_paths = ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"];
-    let mount_str = mount_point.to_string_lossy();
-    critical_paths.iter().any(|&critical| mount_str == critical)
+    // `Path` equality ignores a trailing slash, unlike comparing strings.
+    critical_paths
+        .iter()
+        .any(|critical| mount_point == std::path::Path::new(critical))
 }
 
 #[cfg(test)]
@@ -226,8 +228,11 @@ mod tests {
         };
         assert!(drive.can_toggle_permanent());
 
-        drive.fstab_dirs.push(PathBuf::from("/boot"));
-        assert!(!drive.can_toggle_permanent());
+        // fstab may spell the target with a trailing slash.
+        for system_dir in ["/boot", "/boot/"] {
+            drive.fstab_dirs = vec![PathBuf::from(system_dir)];
+            assert!(!drive.can_toggle_permanent(), "{system_dir}");
+        }
     }
 
     #[test]
