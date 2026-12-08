@@ -45,6 +45,8 @@ const MOUNT_BASE: &str = "/mnt";
 /// influence).
 const BIN_CANDIDATE_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/sbin", "/sbin"];
 
+const ALLOWED_FS_TYPES: &[&str] = &["cifs", "nfs", "nfs4"];
+
 const CREDENTIALS_DIR: &str = "/etc/drivedock/credentials";
 const FSTAB_PATH: &str = "/etc/fstab";
 
@@ -87,8 +89,7 @@ fn run() -> Result<(), String> {
     if slug.is_empty() {
         return Err("share_name does not contain any valid slug characters".to_string());
     }
-    validate_mount_point(&request.mount_point)
-        .map_err(|e| format!("invalid mount_point: {e}"))?;
+    validate_request(&request)?;
 
     match subcommand.as_str() {
         "mount" => cmd_mount(&request, &slug),
@@ -311,6 +312,84 @@ fn slugify(name: &str) -> String {
         .collect()
 }
 
+/// Check every request field before any subcommand acts on it. All fields are
+/// untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
+/// root-executed mount binary.
+fn validate_request(request: &Request) -> Result<(), String> {
+    validate_mount_point(&request.mount_point)
+        .map_err(|e| format!("invalid mount_point: {e}"))?;
+    if !ALLOWED_FS_TYPES.contains(&request.fs_type.as_str()) {
+        return Err(format!(
+            "unsupported fs_type {:?} (expected one of {ALLOWED_FS_TYPES:?})",
+            request.fs_type
+        ));
+    }
+    validate_source(&request.source, &request.fs_type)
+        .map_err(|e| format!("invalid source: {e}"))?;
+    validate_options(&request.options).map_err(|e| format!("invalid options: {e}"))?;
+    // The credentials file is line-based, so a line break would add entries to it.
+    for (name, value) in [
+        ("username", &request.username),
+        ("password", &request.password),
+        ("domain", &request.domain),
+    ] {
+        if value.as_ref().is_some_and(|v| v.contains(['\n', '\r', '\0'])) {
+            return Err(format!("invalid {name}: must not contain line breaks or NUL"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every comma-separated mount option is on the allow-list. Notably
+/// absent: `credentials=` (the helper adds its own), `user`, `exec` and `suid`.
+fn validate_options(options: &str) -> Result<(), String> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let digits = |v: &str, radix| !v.is_empty() && v.chars().all(|c| c.is_digit(radix));
+    for option in options.split(',') {
+        let allowed = match option.split_once('=') {
+            None => ["ro", "rw", "_netdev", "nofail", "noauto", "soft", "hard"].contains(&option),
+            Some(("uid" | "gid", value)) => digits(value, 10),
+            Some(("file_mode" | "dir_mode", value)) => digits(value, 8),
+            Some(("vers", value)) => {
+                !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '.')
+            }
+            Some(_) => false,
+        };
+        if !allowed {
+            return Err(format!("option {option:?} is not allowed"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `source` is a single fstab field of the form `fs_type` expects:
+/// `//host/share` for CIFS, `host:/export` for NFS. The shape check also stops a
+/// leading `-` from being read as a flag by the mount binary. Whitespace and `\`
+/// are rejected rather than escaped: fstab splits on the former and decodes
+/// escapes introduced by the latter.
+fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
+    if source
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err("must not contain whitespace, control characters or '\\'".to_string());
+    }
+
+    let host = if fs_type == "cifs" {
+        source
+            .strip_prefix("//")
+            .and_then(|rest| rest.split('/').next())
+    } else {
+        source.split_once(":/").map(|(host, _)| host)
+    };
+    match host {
+        Some(host) if !host.is_empty() && !host.starts_with(['-', '/']) => Ok(()),
+        _ => Err("expected //host/share (cifs) or host:/export (nfs)".to_string()),
+    }
+}
+
 /// Validate that `mount_point` is a direct child of `/mnt/`, with no `..`
 /// components and no symlink-style tricks reachable via the path string itself.
 /// Rejects anything not of the form `/mnt/<single-segment>`.
@@ -340,6 +419,15 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
         Component::Normal(segment) => {
             if segment == OsStr::new("..") || segment.to_string_lossy().contains("..") {
                 return Err("mount_point must not contain '..'".to_string());
+            }
+            // The path is written to fstab as is, so allow only characters that need
+            // no escaping there.
+            if !segment
+                .to_string_lossy()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err("mount_point name may only use A-Z, a-z, 0-9, '.', '_', '-'".to_string());
             }
         }
         _ => return Err("mount_point contains an invalid path component".to_string()),
@@ -583,6 +671,155 @@ mod tests {
         let stripped = strip_tagged_line(&with_entry, "media-fileserver");
         assert!(!stripped.contains("drivedock:media-fileserver"));
         assert!(stripped.contains("UUID=1234"));
+    }
+
+    /// A request shaped like the ones the GUI sends.
+    fn cifs_request() -> Request {
+        Request {
+            share_name: "media".to_string(),
+            fs_type: "cifs".to_string(),
+            source: "//fileserver/media".to_string(),
+            mount_point: "/mnt/media".to_string(),
+            options: String::new(),
+            username: None,
+            password: None,
+            domain: None,
+        }
+    }
+
+    #[test]
+    fn test_validate_request_allows_only_network_fs_types() {
+        for fs_type in ["cifs", "nfs", "nfs4"] {
+            let mut request = cifs_request();
+            request.fs_type = fs_type.to_string();
+            if fs_type != "cifs" {
+                request.source = "fileserver:/export".to_string();
+            }
+            assert_eq!(validate_request(&request), Ok(()), "{fs_type}");
+        }
+        for fs_type in ["", "ext4", "cifs ", "cifs\n/dev/sda1 / ext4 defaults 0 0"] {
+            let mut request = cifs_request();
+            request.fs_type = fs_type.to_string();
+            assert!(validate_request(&request).is_err(), "{fs_type:?}");
+        }
+    }
+
+    #[test]
+    fn test_validate_request_checks_source_shape_and_characters() {
+        let accepted = [
+            ("cifs", "//fileserver/media"),
+            ("cifs", "//fileserver/My%20Share"),
+            ("nfs", "fileserver:/export/media"),
+            ("nfs4", "[fe80::1]:/export"),
+        ];
+        for (fs_type, source) in accepted {
+            let mut request = cifs_request();
+            request.fs_type = fs_type.to_string();
+            request.source = source.to_string();
+            assert_eq!(validate_request(&request), Ok(()), "{source:?}");
+        }
+
+        let rejected = [
+            ("cifs", ""),
+            ("cifs", "///media"),
+            ("cifs", "/dev/sda1"),
+            ("cifs", "-oremount"),
+            ("cifs", "//fileserver/me dia"),
+            ("cifs", "//fileserver/me\tdia"),
+            ("cifs", "//fileserver/me\0dia"),
+            ("cifs", "//fileserver/me\\040dia"),
+            ("cifs", "//fileserver/media\n/dev/sda1 / ext4 defaults 0 0"),
+            ("nfs", "//fileserver/media"),
+            ("nfs", ":/export"),
+            ("nfs", "fileserver"),
+            ("nfs", "-v:/export"),
+        ];
+        for (fs_type, source) in rejected {
+            let mut request = cifs_request();
+            request.fs_type = fs_type.to_string();
+            request.source = source.to_string();
+            assert!(validate_request(&request).is_err(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn test_validate_request_allow_lists_options() {
+        let accepted = [
+            "",
+            "ro",
+            "rw,_netdev,nofail,noauto",
+            "soft",
+            "hard",
+            "uid=1000,gid=1000",
+            "vers=3.0",
+            "file_mode=0644,dir_mode=0755",
+        ];
+        for options in accepted {
+            let mut request = cifs_request();
+            request.options = options.to_string();
+            assert_eq!(validate_request(&request), Ok(()), "{options:?}");
+        }
+
+        let rejected = [
+            "credentials=/etc/shadow",
+            "user",
+            "exec",
+            "suid",
+            "uid=",
+            "uid=root",
+            "vers=3.0 0 0",
+            "file_mode=0999",
+            "ro,",
+            "ro, rw",
+            "ro\n/dev/sda1 / ext4 defaults 0 0",
+        ];
+        for options in rejected {
+            let mut request = cifs_request();
+            request.options = options.to_string();
+            assert!(validate_request(&request).is_err(), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn test_validate_request_rejects_unsafe_mount_point_characters() {
+        let mut request = cifs_request();
+        request.mount_point = "/mnt/My_share-1.2".to_string();
+        assert_eq!(validate_request(&request), Ok(()));
+
+        for mount_point in [
+            "/mnt/me dia",
+            "/mnt/me\tdia",
+            "/mnt/me\0dia",
+            "/mnt/me\\040dia",
+            "/mnt/media#",
+            "/mnt/media\n",
+            "/mnt/media\n/dev/sda1",
+        ] {
+            request.mount_point = mount_point.to_string();
+            assert!(validate_request(&request).is_err(), "{mount_point:?}");
+        }
+    }
+
+    #[test]
+    fn test_validate_request_rejects_line_breaks_in_credentials() {
+        let mut request = cifs_request();
+        request.username = Some("jane doe".to_string());
+        request.password = Some("p@ss word\t\\#,=".to_string());
+        request.domain = Some(String::new());
+        assert_eq!(validate_request(&request), Ok(()));
+
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            for field in 0..3 {
+                let mut request = cifs_request();
+                let value = Some(bad.to_string());
+                match field {
+                    0 => request.username = value,
+                    1 => request.password = value,
+                    _ => request.domain = value,
+                }
+                assert!(validate_request(&request).is_err(), "field {field}: {bad:?}");
+            }
+        }
     }
 
     #[test]
