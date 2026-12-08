@@ -15,6 +15,7 @@
 use anyhow::Result;
 use gio::prelude::*;
 
+use crate::mount_table::{network_mounts, read_proc_mounts};
 use crate::network::mount::is_persisted;
 
 /// A network share, discovered via GVfs (`network:///`).
@@ -67,7 +68,7 @@ pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
         }
     };
 
-    if let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") {
+    if let Ok(proc_mounts) = read_proc_mounts() {
         for share in &mut shares {
             share.mounted = is_network_mount_active(&proc_mounts, &share.uri);
         }
@@ -165,15 +166,21 @@ pub(crate) fn is_network_uri(uri: &str) -> bool {
 
 /// Convert a GVfs share URI (e.g. `smb://host/share`, `nfs://host/export/path`) into
 /// the `mount.cifs`/`mount.nfs` "source" string kernel mounts use in `/proc/mounts`
-/// (`//host/share` for CIFS, `host:/export/path` for NFS). Returns `None` for
-/// unsupported/unrecognized schemes (e.g. `dav://`, `ftp://` - those never get a
-/// kernel mount under this design).
+/// (`//host/share` for CIFS, `host:/export/path` for NFS), percent-decoded. Returns
+/// `None` for unsupported/unrecognized schemes (e.g. `dav://`, `ftp://` - those never
+/// get a kernel mount under this design) and for URIs that do not decode.
 pub(crate) fn mount_source_from_uri(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once("://")?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     if host.is_empty() {
         return None;
     }
+    let host = percent_decode(host)?;
+    let path = path
+        .split('/')
+        .map(percent_decode)
+        .collect::<Option<Vec<_>>>()?
+        .join("/");
     match scheme.to_ascii_lowercase().as_str() {
         "smb" | "cifs" => Some(format!("//{host}/{path}")),
         "nfs" => Some(format!("{host}:/{path}")),
@@ -181,24 +188,21 @@ pub(crate) fn mount_source_from_uri(uri: &str) -> Option<String> {
     }
 }
 
+/// Percent-decode one URI segment. `None` for a bad escape, an encoded `/` or NUL, or
+/// a result that is not UTF-8.
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = glib::Uri::unescape_bytes(segment, Some("/")).ok()?;
+    let decoded = String::from_utf8(bytes.to_vec()).ok()?;
+    (!decoded.contains('\0')).then_some(decoded)
+}
+
 /// Whether `uri` currently has a real kernel `cifs`/`cifs2`/`nfs`/`nfs4` mount, per
 /// a `/proc/mounts` snapshot.
 pub(crate) fn is_network_mount_active(proc_mounts: &str, uri: &str) -> bool {
-    const NETWORK_FS_TYPES: &[&str] = &["cifs", "cifs2", "nfs", "nfs4"];
     let Some(source) = mount_source_from_uri(uri) else {
         return false;
     };
-    proc_mounts.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        let Some(mount_source) = fields.next() else {
-            return false;
-        };
-        let _mount_dir = fields.next();
-        let Some(fs_type) = fields.next() else {
-            return false;
-        };
-        NETWORK_FS_TYPES.contains(&fs_type) && mount_source == source
-    })
+    network_mounts(proc_mounts).any(|(mount_source, _)| mount_source == source)
 }
 
 #[cfg(test)]
@@ -238,6 +242,31 @@ mod tests {
     #[test]
     fn test_mount_source_from_uri_unsupported_scheme() {
         assert_eq!(mount_source_from_uri("dav://host/share"), None);
+    }
+
+    #[test]
+    fn test_mount_source_from_uri_percent_decodes() {
+        let cases = [
+            ("smb://fileserver/My%20Share", "//fileserver/My Share"),
+            ("smb://fileserver/Caf%C3%A9", "//fileserver/Café"),
+            ("smb://B%C3%BCro/media", "//Büro/media"),
+            ("nfs://fileserver/my%20export/a", "fileserver:/my export/a"),
+        ];
+        for (uri, source) in cases {
+            assert_eq!(mount_source_from_uri(uri).as_deref(), Some(source), "{uri}");
+        }
+        // Not an escape, a NUL, and bytes that are not UTF-8.
+        for uri in ["smb://fs/a%zz", "smb://fs/a%00", "smb://fs/a%FF"] {
+            assert_eq!(mount_source_from_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_is_network_mount_active_with_spaces_and_non_ascii() {
+        let proc_mounts = "//fileserver/My\\040Share /mnt/myshare cifs rw 0 0\n\
+             //fileserver/Café /mnt/caf cifs rw 0 0\n";
+        assert!(is_network_mount_active(proc_mounts, "smb://fileserver/My%20Share"));
+        assert!(is_network_mount_active(proc_mounts, "smb://fileserver/Caf%C3%A9"));
     }
 
     #[test]

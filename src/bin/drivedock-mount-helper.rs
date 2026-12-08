@@ -26,6 +26,10 @@
 //! cannot be exercised via `cargo test` (needs root + a real mountable target) -
 //! this is a documented testing boundary, not a defect.
 
+#[path = "../mount_table.rs"]
+mod mount_table;
+
+use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::fs;
@@ -128,8 +132,7 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
         cred_path = Some(write_credentials_file(request, slug)?);
     }
 
-    let mounts = fs::read_to_string("/proc/mounts")
-        .map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
+    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
     if is_mounted(&mounts, &request.mount_point, &request.source) {
         // Idempotent no-op.
         return Ok(());
@@ -205,8 +208,7 @@ fn write_credentials_file(request: &Request, slug: &str) -> Result<PathBuf, Stri
 // ---------------------------------------------------------------------------
 
 fn cmd_unmount(request: &Request) -> Result<(), String> {
-    let mounts = fs::read_to_string("/proc/mounts")
-        .map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
+    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
     if !is_mounted(&mounts, &request.mount_point, &request.source) {
         // Idempotent no-op.
         return Ok(());
@@ -398,15 +400,13 @@ fn validate_options(options: &str) -> Result<(), String> {
 
 /// Validate that `source` is a single fstab field of the form `fs_type` expects:
 /// `//host/share` for CIFS, `host:/export` for NFS. The shape check also stops a
-/// leading `-` from being read as a flag by the mount binary. Whitespace and `\`
-/// are rejected rather than escaped: fstab splits on the former and decodes
-/// escapes introduced by the latter.
+/// leading `-` from being read as a flag by the mount binary. The share path may hold
+/// spaces (fstab splits only on the ASCII one, which `build_fstab_line` escapes), the
+/// host may not. Control characters and `\`, which introduces fstab escapes, are
+/// rejected.
 fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
-    if source
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
-    {
-        return Err("must not contain whitespace, control characters or '\\'".to_string());
+    if source.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("must not contain control characters or '\\'".to_string());
     }
     // mount.cifs pastes the share path into its comma-separated option string, so a
     // comma there would add options that bypass the allow-list.
@@ -422,7 +422,11 @@ fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
         source.split_once(":/").map(|(host, _)| host)
     };
     match host {
-        Some(host) if !host.is_empty() && !host.starts_with(['-', '/', '#']) => Ok(()),
+        Some(host)
+            if !host.is_empty() && !host.starts_with(['-', '/', '#']) && !host.contains(char::is_whitespace) =>
+        {
+            Ok(())
+        }
         _ => Err("expected //host/share (cifs) or host:/export (nfs)".to_string()),
     }
 }
@@ -477,20 +481,8 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
 /// mounted with a `cifs`/`cifs2`/`nfs`/`nfs4` filesystem whose source matches
 /// `source`.
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
-    const NETWORK_FS_TYPES: &[&str] = &["cifs", "cifs2", "nfs", "nfs4"];
-    proc_mounts.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        let Some(mount_source) = fields.next() else {
-            return false;
-        };
-        let Some(mount_dir) = fields.next() else {
-            return false;
-        };
-        let Some(fs_type) = fields.next() else {
-            return false;
-        };
-        NETWORK_FS_TYPES.contains(&fs_type) && mount_dir == mount_point && mount_source == source
-    })
+    network_mounts(proc_mounts)
+        .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
 }
 
 /// Resolve a binary name (e.g. `mount.cifs`) against the fixed, root-owned
@@ -564,6 +556,9 @@ fn build_fstab_line(
     } else {
         opts.join(",")
     };
+
+    // fstab splits fields on spaces and decodes `\040` back into one.
+    let source = source.replace(' ', "\\040");
 
     format!("{source} {mount_point} {fs_type} {opts_str} 0 0  # drivedock:{slug}")
 }
@@ -644,6 +639,21 @@ mod tests {
             "fileserver:/export/media"
         ));
         assert!(!is_mounted(proc_mounts, "/", "/dev/sda1"));
+    }
+
+    #[test]
+    fn test_is_mounted_decodes_escaped_source() {
+        let proc_mounts = "//fileserver/My\\040Share /mnt/myshare cifs rw 0 0\n";
+        assert!(is_mounted(proc_mounts, "/mnt/myshare", "//fileserver/My Share"));
+    }
+
+    #[test]
+    fn test_build_fstab_line_escapes_spaces_in_source() {
+        let line = build_fstab_line("//fileserver/My Share", "/mnt/myshare", "cifs", "", None, "myshare");
+        assert_eq!(
+            line,
+            "//fileserver/My\\040Share /mnt/myshare cifs _netdev 0 0  # drivedock:myshare"
+        );
     }
 
     #[test]
@@ -776,6 +786,11 @@ mod tests {
             ("cifs", "//fileserver/My%20Share"),
             ("nfs", "fileserver:/export/media"),
             ("nfs4", "[fe80::1]:/export"),
+            ("cifs", "//fileserver/My Share"),
+            ("cifs", "//fileserver/Café"),
+            ("nfs", "fileserver:/my export"),
+            ("cifs", "//fileserver/My\u{3000}Share"),
+            ("cifs", "//fileserver/me\u{a0}dia"),
         ];
         for (fs_type, source) in accepted {
             let mut request = cifs_request();
@@ -789,7 +804,9 @@ mod tests {
             ("cifs", "///media"),
             ("cifs", "/dev/sda1"),
             ("cifs", "-oremount"),
-            ("cifs", "//fileserver/me dia"),
+            ("cifs", "//file server/media"),
+            ("cifs", "//file\u{3000}server/media"),
+            ("nfs", "file server:/export"),
             ("cifs", "//fileserver/me\tdia"),
             ("cifs", "//fileserver/me\0dia"),
             ("cifs", "//fileserver/me\\040dia"),
