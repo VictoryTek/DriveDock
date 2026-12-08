@@ -146,13 +146,17 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     })
 }
 
+fn proc_mounts() -> Result<String, String> {
+    read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))
+}
+
 /// Write the credentials file at `cred_path`, if any, and mount the share with it.
 fn mount_share(request: &Request, cred_path: Option<&Path>) -> Result<(), String> {
     if let Some(cred_path) = cred_path {
         write_credentials_file(request, cred_path)?;
     }
 
-    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
+    let mounts = proc_mounts()?;
     if is_mounted(&mounts, &request.mount_point, &request.source) {
         // Idempotent no-op.
         return Ok(());
@@ -227,9 +231,13 @@ fn remove_unused_credentials(fstab_path: &Path, cred_path: &Path) -> Result<(), 
     if fstab_uses_credentials(&fstab, &cred_path.display().to_string()) {
         return Ok(());
     }
-    match fs::remove_file(cred_path) {
+    remove_if_present(cred_path)
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("failed to delete {}: {e}", cred_path.display()))
+            Err(format!("failed to delete {}: {e}", path.display()))
         }
         _ => Ok(()),
     }
@@ -250,8 +258,8 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
 
 fn cmd_unmount(request: &Request) -> Result<(), String> {
     unmount_share(request)?;
-    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
-    if is_occupied(&mounts, &request.mount_point) {
+    let mounts = proc_mounts()?;
+    if has_network_mount(&mounts, &request.mount_point) {
         // Another share is mounted there, and the file is that one's.
         return Ok(());
     }
@@ -272,7 +280,7 @@ fn mount_point_credentials(mount_point: &str) -> Option<PathBuf> {
 }
 
 fn unmount_share(request: &Request) -> Result<(), String> {
-    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
+    let mounts = proc_mounts()?;
     if !is_mounted(&mounts, &request.mount_point, &request.source) {
         // Idempotent no-op.
         return Ok(());
@@ -333,12 +341,7 @@ fn cmd_persist(request: &Request, slug: &str) -> Result<(), String> {
 fn cmd_unpersist(_request: &Request, slug: &str) -> Result<(), String> {
     with_locked_fstab(|contents| strip_tagged_line(contents, slug))?;
 
-    let cred_path = credentials_path(slug);
-    if cred_path.exists() {
-        fs::remove_file(&cred_path)
-            .map_err(|e| format!("failed to delete {}: {e}", cred_path.display()))?;
-    }
-    Ok(())
+    remove_if_present(&credentials_path(slug))
 }
 
 /// Run `transform` over `/etc/fstab` and replace the file with the result.
@@ -549,7 +552,7 @@ fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
 }
 
 /// Whether any `cifs`/`nfs` share is mounted at `mount_point`.
-fn is_occupied(proc_mounts: &str, mount_point: &str) -> bool {
+fn has_network_mount(proc_mounts: &str, mount_point: &str) -> bool {
     network_mounts(proc_mounts).any(|(_, mount_dir)| mount_dir == mount_point)
 }
 
@@ -1121,10 +1124,10 @@ mod tests {
     }
 
     #[test]
-    fn test_is_occupied_by_a_network_mount_of_any_source() {
+    fn test_has_network_mount_of_any_source() {
         let proc_mounts = "//other/media /mnt/media cifs rw 0 0\n";
-        assert!(is_occupied(proc_mounts, "/mnt/media"));
-        assert!(!is_occupied(proc_mounts, "/mnt/media2"));
+        assert!(has_network_mount(proc_mounts, "/mnt/media"));
+        assert!(!has_network_mount(proc_mounts, "/mnt/media2"));
     }
 
     /// A fresh directory holding an `fstab` path and a lock path.

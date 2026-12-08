@@ -138,4 +138,5 @@ action). This will prompt for authentication (via your desktop's Polkit agent) t
 first time a mount/persist/unmount/unpersist action runs. Credentials for shares
 that need them are written by the helper (as root) to
 `/etc/drivedock/credentials/<slug>.cred` (mode `0600`, root:root) - never to
-`/etc/fstab` itself.
+`/etc/fstab` itself. A failed mount, or an unmount, deletes the file again unless an
+`/etc/fstab` entry uses it.
