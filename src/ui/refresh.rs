@@ -3,33 +3,63 @@
 use libadwaita as adw;
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// The rows shown in a preferences group. libadwaita keeps rows inside internal
-/// widgets, so they cannot be found again by walking the group's children.
-#[derive(Clone)]
-pub struct RowList {
+/// The rows of the Drives group: local drives, then network shares. Each part is
+/// replaced on its own, so a slow network scan does not hold back a plugged-in drive.
+///
+/// libadwaita keeps rows inside internal widgets, so they cannot be found again by
+/// walking the group's children.
+pub struct DriveRows {
     group: adw::PreferencesGroup,
-    rows: Rc<RefCell<Vec<gtk::Widget>>>,
+    /// Shown when a scan has ended with neither drives nor shares.
+    placeholder: gtk::Widget,
+    local: RefCell<Vec<gtk::Widget>>,
+    network: RefCell<Vec<gtk::Widget>>,
+    shown: RefCell<Vec<gtk::Widget>>,
+    scanned: Cell<bool>,
 }
 
-impl RowList {
-    pub fn new(group: adw::PreferencesGroup) -> Self {
-        Self { group, rows: Default::default() }
+impl DriveRows {
+    pub fn new(group: adw::PreferencesGroup, placeholder: gtk::Widget) -> Self {
+        Self {
+            group,
+            placeholder,
+            local: Default::default(),
+            network: Default::default(),
+            shown: Default::default(),
+            scanned: Cell::new(false),
+        }
     }
 
-    /// Remove the rows shown now and show `rows` instead.
-    pub fn replace(&self, rows: Vec<gtk::Widget>) {
-        for row in self.rows.take() {
+    pub fn show_local(&self, rows: Vec<gtk::Widget>) {
+        self.local.replace(rows);
+        self.show();
+    }
+
+    pub fn show_network(&self, rows: Vec<gtk::Widget>) {
+        self.network.replace(rows);
+        self.scanned.set(true);
+        self.show();
+    }
+
+    fn show(&self) {
+        for row in self.shown.take() {
             self.group.remove(&row);
+        }
+        let mut rows = self.local.borrow().clone();
+        rows.extend(self.network.borrow().iter().cloned());
+        if rows.is_empty() && self.scanned.get() {
+            rows.push(self.placeholder.clone());
         }
         for row in &rows {
             self.group.add(row);
         }
-        self.rows.replace(rows);
+        self.shown.replace(rows);
     }
 }
 
@@ -45,6 +75,8 @@ struct Inner {
     latest: Cell<u64>,
     running: Cell<bool>,
     again: Cell<bool>,
+    /// Drives and shares with an operation in progress.
+    busy: RefCell<HashSet<String>>,
 }
 
 impl Refresher {
@@ -59,6 +91,7 @@ impl Refresher {
             latest: Cell::new(0),
             running: Cell::new(false),
             again: Cell::new(false),
+            busy: Default::default(),
         }))
     }
 
@@ -93,10 +126,38 @@ impl Refresher {
         });
     }
 
+    /// Mark `key` (a device or share URI) as being operated on until the returned
+    /// guard is dropped, which also refreshes. A refresh can rebuild a row while its
+    /// operation runs, and the new row must not offer to start it again.
+    pub fn busy(&self, key: &str) -> Busy {
+        self.0.busy.borrow_mut().insert(key.to_string());
+        Busy {
+            refresher: self.clone(),
+            key: key.to_string(),
+        }
+    }
+
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.0.busy.borrow().contains(key)
+    }
+
     fn supersede(&self) -> u64 {
         let request = self.0.latest.get() + 1;
         self.0.latest.set(request);
         request
+    }
+}
+
+/// An operation in progress, from `Refresher::busy`.
+pub struct Busy {
+    refresher: Refresher,
+    key: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.refresher.0.busy.borrow_mut().remove(&self.key);
+        self.refresher.now();
     }
 }
 
@@ -105,18 +166,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_replace_removes_the_old_rows() {
+    fn test_local_drives_show_without_waiting_for_the_network_scan() {
         crate::ui::gtk_test(|| {
             adw::init().unwrap();
-            let list = RowList::new(adw::PreferencesGroup::new());
-            let old: gtk::Widget = adw::ActionRow::new().upcast();
-            let new: gtk::Widget = adw::ActionRow::new().upcast();
+            let row = || -> gtk::Widget { adw::ActionRow::new().upcast() };
+            let (placeholder, share, old_drive, new_drive) = (row(), row(), row(), row());
+            let list = DriveRows::new(adw::PreferencesGroup::new(), placeholder.clone());
+            let shown = |row: &gtk::Widget| row.parent().is_some();
 
-            list.replace(vec![old.clone()]);
-            list.replace(vec![new.clone()]);
+            list.show_local(vec![]);
+            assert!(!shown(&placeholder), "nothing is known yet");
+            list.show_network(vec![]);
+            assert!(shown(&placeholder));
 
-            assert!(old.parent().is_none());
-            assert!(new.parent().is_some());
+            list.show_local(vec![old_drive.clone()]);
+            assert!(shown(&old_drive) && !shown(&placeholder));
+            list.show_network(vec![share.clone()]);
+
+            list.show_local(vec![new_drive.clone()]);
+            assert!(shown(&new_drive) && !shown(&old_drive));
+            assert!(shown(&share), "share rows stay until the next scan ends");
         });
     }
 
@@ -154,7 +223,7 @@ mod tests {
     #[test]
     fn test_requests_during_a_refresh_run_one_more_after_it() {
         on_main_loop(|wait| {
-            // (started, running at once, most running at once)
+            // (started, running now, most running at once)
             let runs = Rc::new(Cell::new((0, 0, 0)));
             let counted = runs.clone();
             let refresher = Refresher::new(Duration::from_millis(10), move |_| {
@@ -175,6 +244,29 @@ mod tests {
             wait(500);
 
             assert_eq!(runs.get(), (2, 0, 1));
+        });
+    }
+
+    #[test]
+    fn test_an_operation_marks_its_drive_busy_and_refreshes_when_it_ends() {
+        on_main_loop(|wait| {
+            let runs = Rc::new(Cell::new(0));
+            let counted = runs.clone();
+            let refresher = Refresher::new(Duration::from_millis(10), move |_| {
+                counted.set(counted.get() + 1);
+                async {}
+            });
+
+            let operation = refresher.busy("/dev/sda1");
+            assert!(refresher.is_busy("/dev/sda1"));
+            assert!(!refresher.is_busy("/dev/sdb1"));
+            wait(50);
+            assert_eq!(runs.get(), 0);
+
+            drop(operation);
+            assert!(!refresher.is_busy("/dev/sda1"));
+            wait(50);
+            assert_eq!(runs.get(), 1);
         });
     }
 }

@@ -10,7 +10,7 @@ use crate::dock;
 use crate::network;
 use crate::system;
 use crate::udisks::Udisks;
-use crate::ui::refresh::{Refresher, RowList};
+use crate::ui::refresh::{DriveRows, Refresher};
 
 /// How long volume and mount changes must stop arriving before the list refreshes.
 const REFRESH_DELAY: Duration = Duration::from_millis(500);
@@ -125,7 +125,12 @@ impl Window {
         main_box.append(&drives_group);
         main_box.append(&status_widget);
 
-        let rows = RowList::new(drives_group);
+        let placeholder = adw::ActionRow::builder()
+            .title("No drives or shares found")
+            .subtitle("Connect a drive or scan again once a network share is available")
+            .build();
+        placeholder.add_prefix(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
+        let rows = Rc::new(DriveRows::new(drives_group, placeholder.upcast()));
         let refresh_btn_busy = refresh_btn.clone();
         let refresher = Refresher::new(REFRESH_DELAY, move |refresher| {
             let rows = rows.clone();
@@ -221,16 +226,15 @@ impl Window {
         (group.upcast(), StatusHandle { icon, label })
     }
 
-    /// Repopulate the Drives section from both local and network discovery. The old
-    /// rows stay up until the new ones are ready. Call it through the `Refresher`.
-    async fn refresh_drives(rows: &RowList, status: &StatusHandle, refresher: &Refresher) {
-        let mut found: Vec<gtk::Widget> = Vec::new();
-
+    /// Repopulate the Drives section from both local and network discovery. Old rows
+    /// stay up until their replacements are ready. Call it through the `Refresher`.
+    async fn refresh_drives(rows: &DriveRows, status: &StatusHandle, refresher: &Refresher) {
+        let mut local: Vec<gtk::Widget> = Vec::new();
         match system::list_local_drives().await {
             Ok(drives) => {
                 for drive in drives {
                     let row = Self::create_local_drive_row(&drive, refresher.clone(), status.clone());
-                    found.push(row.upcast());
+                    local.push(row.upcast());
                 }
             }
             Err(e) => {
@@ -238,12 +242,14 @@ impl Window {
                 status.set_error(&format!("Failed to list local drives: {e}"));
             }
         }
+        rows.show_local(local);
 
+        let mut network: Vec<gtk::Widget> = Vec::new();
         match network::scan_network_shares().await {
             Ok(shares) => {
                 for share in shares {
                     let row = Self::create_network_share_row(&share, refresher.clone(), status.clone());
-                    found.push(row.upcast());
+                    network.push(row.upcast());
                 }
             }
             Err(e) => {
@@ -251,18 +257,7 @@ impl Window {
                 status.set_error(&format!("Failed to scan network shares: {e}"));
             }
         }
-
-        if found.is_empty() {
-            let placeholder = adw::ActionRow::builder()
-                .title("No drives or shares found")
-                .subtitle("Connect a drive or scan again once a network share is available")
-                .build();
-            let icon = gtk::Image::from_icon_name("drive-harddisk-symbolic");
-            placeholder.add_prefix(&icon);
-            found.push(placeholder.upcast());
-        }
-
-        rows.replace(found);
+        rows.show_network(network);
     }
 
     /// Small "kind" badge shown as a row suffix (e.g. "Local", "SMB", "NFS").
@@ -290,6 +285,8 @@ impl Window {
             .title(&drive.name)
             .subtitle(&subtitle)
             .build();
+
+        row.set_sensitive(!refresher.is_busy(&drive.device));
 
         let icon = gtk::Image::from_icon_name(Self::icon_for_drive(drive));
         row.add_prefix(&icon);
@@ -364,6 +361,7 @@ impl Window {
                 check.set_sensitive(false);
 
                 glib::spawn_future_local(async move {
+                    let _busy = refresher.busy(&device);
                     let result = async {
                         let udisks = Udisks::new().await?;
                         let object = udisks
@@ -382,11 +380,7 @@ impl Window {
                     .await;
 
                     match result {
-                        Ok(dock_result) => {
-                            status.set_ok(&dock_result.message);
-                            // The row may have been rebuilt while this ran.
-                            refresher.now();
-                        }
+                        Ok(dock_result) => status.set_ok(&dock_result.message),
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
@@ -425,10 +419,10 @@ impl Window {
                     let btn_clone = btn.clone();
 
                     glib::spawn_future_local(async move {
+                        let _busy = refresher.busy(&device);
                         match system::unmount_drive(&mount_point, &device, uuid.as_deref()).await {
                             Ok(()) => {
                                 status.set_ok(&format!("Undocked {}", mount_point.display()));
-                                refresher.now();
                             }
                             Err(e) => {
                                 tracing::error!("Failed to undock {}: {e}", mount_point.display());
@@ -467,6 +461,7 @@ impl Window {
                 let btn_clone = btn.clone();
 
                 glib::spawn_future_local(async move {
+                    let _busy = refresher.busy(&device);
                     let result = async {
                         let udisks = Udisks::new().await?;
                         let object = udisks.find_block_object(&device, uuid.as_deref()).await?;
@@ -477,7 +472,6 @@ impl Window {
                     match result {
                         Ok(mount_path) => {
                             status.set_ok(&format!("Docked {device} at {mount_path}"));
-                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to dock {device}: {e}");
@@ -520,6 +514,8 @@ impl Window {
             .subtitle(&subtitle)
             .build();
 
+        row.set_sensitive(!refresher.is_busy(&share.uri));
+
         let icon = gtk::Image::from_icon_name("folder-remote-symbolic");
         row.add_prefix(&icon);
         row.add_suffix(&Self::kind_badge(&share.protocol));
@@ -549,6 +545,7 @@ impl Window {
                 let parent_window = check.root().and_downcast_ref::<gtk::Window>().cloned();
 
                 glib::spawn_future_local(async move {
+                    let _busy = refresher.busy(&share.uri);
                     let creds = if enable && share.protocol == "SMB" {
                         network::collect_credentials(parent_window.as_ref()).await
                     } else {
@@ -557,11 +554,7 @@ impl Window {
 
                     let result = network::set_persistent(&share, creds, enable).await;
                     match result {
-                        Ok(dock_result) => {
-                            status.set_ok(&dock_result.message);
-                            // The row may have been rebuilt while this ran.
-                            refresher.now();
-                        }
+                        Ok(dock_result) => status.set_ok(&dock_result.message),
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
@@ -595,10 +588,10 @@ impl Window {
                 let btn_clone = btn.clone();
 
                 glib::spawn_future_local(async move {
+                    let _busy = refresher.busy(&share.uri);
                     match network::unmount_share(&share).await {
                         Ok(()) => {
                             status.set_ok(&format!("Undocked {}", share.uri));
-                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to undock {}: {e}", share.uri);
@@ -634,6 +627,7 @@ impl Window {
                     .cloned();
 
                 glib::spawn_future_local(async move {
+                    let _busy = refresher.busy(&share.uri);
                     let creds = if share.protocol == "SMB" {
                         network::collect_credentials(parent_window.as_ref()).await
                     } else {
@@ -643,7 +637,6 @@ impl Window {
                     match network::mount_share(&share, creds).await {
                         Ok(()) => {
                             status.set_ok(&format!("Docked {}", share.uri));
-                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to dock {}: {e}", share.uri);
