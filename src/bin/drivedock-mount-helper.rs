@@ -250,6 +250,11 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
 
 fn cmd_unmount(request: &Request) -> Result<(), String> {
     unmount_share(request)?;
+    let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
+    if is_occupied(&mounts, &request.mount_point) {
+        // Another share is mounted there, and the file is that one's.
+        return Ok(());
+    }
     // The kernel does not need the file once mounted; only an fstab entry does.
     match mount_point_credentials(&request.mount_point) {
         Some(cred_path) => remove_unused_credentials(Path::new(FSTAB_PATH), &cred_path)
@@ -541,6 +546,11 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
     network_mounts(proc_mounts)
         .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
+}
+
+/// Whether any `cifs`/`nfs` share is mounted at `mount_point`.
+fn is_occupied(proc_mounts: &str, mount_point: &str) -> bool {
+    network_mounts(proc_mounts).any(|(_, mount_dir)| mount_dir == mount_point)
 }
 
 /// Resolve a binary name (e.g. `mount.cifs`) against the fixed, root-owned
@@ -1108,6 +1118,13 @@ mod tests {
         for mount_point in ["/mnt/Media", "/mnt/my.share"] {
             assert_eq!(mount_point_credentials(mount_point), None, "{mount_point}");
         }
+    }
+
+    #[test]
+    fn test_is_occupied_by_a_network_mount_of_any_source() {
+        let proc_mounts = "//other/media /mnt/media cifs rw 0 0\n";
+        assert!(is_occupied(proc_mounts, "/mnt/media"));
+        assert!(!is_occupied(proc_mounts, "/mnt/media2"));
     }
 
     /// A fresh directory holding an `fstab` path and a lock path.
