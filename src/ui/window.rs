@@ -728,13 +728,13 @@ impl Window {
 
     /// List a share typed by the user in `typed`, and dock it if it is not docked.
     fn connect_share(
-        share: network::NetworkShare,
+        mut share: network::NetworkShare,
         typed: &RefCell<Vec<network::NetworkShare>>,
         refresher: &Refresher,
         parent: Option<gtk::Window>,
         status: &StatusHandle,
     ) {
-        let check = match network::connect_check(&share) {
+        let check = match network::connect_check(&mut share) {
             Ok(check) => check,
             Err(e) => {
                 tracing::error!("Failed to connect to {}: {e:#}", share.uri);

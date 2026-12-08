@@ -90,6 +90,28 @@ pub enum Connect {
     NameTaken(String),
 }
 
+/// Rename a typed `share` after DriveDock's fstab entry for its source, or else after
+/// the `/mnt` directory it is mounted on, so that no second mount point, credentials
+/// file or fstab entry is made for it.
+fn adopt_name(share: &mut NetworkShare, proc_mounts: &str, fstab: &str) {
+    let Some(source) = mount_source_from_uri(&share.uri) else {
+        return;
+    };
+    let tagged = fstab.lines().map(str::trim).find_map(|line| {
+        let (entry, slug) = line.split_once("# drivedock:")?;
+        let field = entry.split_ascii_whitespace().next()?;
+        (!line.starts_with('#') && field.replace("\\040", " ") == source).then(|| slug.to_string())
+    });
+    let mounted = || {
+        let dir = network_mount_point(proc_mounts, &share.uri)?;
+        let name = dir.strip_prefix("/mnt").ok()?.to_str()?;
+        (slugify(name) == name && !name.is_empty()).then(|| name.to_string())
+    };
+    if let Some(name) = tagged.or_else(mounted) {
+        share.display_name = name;
+    }
+}
+
 /// Decide from `/proc/mounts` and `/etc/fstab` contents what connecting to `share`
 /// should do.
 fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connect {
@@ -120,14 +142,15 @@ fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connec
     }
 }
 
-/// `check_connect` against the running system.
-pub fn connect_check(share: &NetworkShare) -> Result<Connect> {
+/// `adopt_name`, then `check_connect`, against the running system.
+pub fn connect_check(share: &mut NetworkShare) -> Result<Connect> {
     let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
     let fstab = match std::fs::read_to_string("/etc/fstab") {
         Ok(fstab) => fstab,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).context("failed to read /etc/fstab"),
     };
+    adopt_name(share, &proc_mounts, &fstab);
     Ok(check_connect(share, &proc_mounts, &fstab))
 }
 
@@ -513,6 +536,23 @@ mod tests {
         let automount = "systemd-1 /mnt/media autofs rw 0 0\n";
         let own = "//nas/media /mnt/media cifs x-systemd.automount 0 0\n";
         assert_eq!(check_connect(&share, automount, own), Connect::Dock);
+    }
+
+    #[test]
+    fn test_connecting_reuses_the_name_a_share_already_has() {
+        let name = |proc_mounts, fstab| {
+            let mut share = crate::network::share_from_address("smb://nas/My Share").unwrap();
+            adopt_name(&mut share, proc_mounts, fstab);
+            share.display_name
+        };
+        let fstab = "//nas/My\\040Share /mnt/backups cifs _netdev 0 0  # drivedock:backups\n";
+        let mounted = "//nas/My\\040Share /mnt/team cifs rw 0 0\n";
+        assert_eq!(name("", fstab), "backups");
+        assert_eq!(name(mounted, fstab), "backups");
+        assert_eq!(name(mounted, ""), "team");
+        // Not a place DriveDock can name, and another share's entry.
+        assert_eq!(name("//nas/My\\040Share /srv/team cifs rw 0 0\n", ""), "My Share");
+        assert_eq!(name("", "//nas/other /mnt/x cifs _netdev 0 0  # drivedock:x\n"), "My Share");
     }
 
     #[test]
