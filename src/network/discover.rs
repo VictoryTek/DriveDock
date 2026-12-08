@@ -74,7 +74,11 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
             Vec::new()
         }
     };
-    add_typed_shares(&mut shares, typed);
+    let fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_else(|e| {
+        tracing::warn!("Failed to read /etc/fstab: {e}");
+        String::new()
+    });
+    add_typed_shares(&mut shares, &fstab, typed);
 
     if let Ok(proc_mounts) = read_proc_mounts() {
         for share in &mut shares {
@@ -84,13 +88,8 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
         tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
     }
 
-    match std::fs::read_to_string("/etc/fstab") {
-        Ok(fstab) => {
-            for share in &mut shares {
-                share.persisted = is_persisted(&fstab, &share.display_name);
-            }
-        }
-        Err(e) => tracing::warn!("Failed to read /etc/fstab: {e}"),
+    for share in &mut shares {
+        share.persisted = is_persisted(&fstab, &share.display_name);
     }
 
     tracing::info!("Found {} network shares", shares.len());
@@ -98,12 +97,14 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
 }
 
 /// Add the typed shares. One that is listed already takes that row's place, keeping the
-/// name its mount point, credentials and fstab entry are named after.
-fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
+/// name its mount point, credentials and fstab entry are named after, unless `fstab`
+/// already holds an entry under the listed name.
+fn add_typed_shares(shares: &mut Vec<NetworkShare>, fstab: &str, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
         match shares.iter_mut().find(|s| mount_source_from_uri(&s.uri) == source) {
-            Some(listed) => *listed = share.clone(),
+            Some(listed) if !is_persisted(fstab, &listed.display_name) => *listed = share.clone(),
+            Some(_) => {}
             None => shares.push(share.clone()),
         }
     }
@@ -332,6 +333,7 @@ mod tests {
         let mut shares = vec![share("smb://nas/My%20Share")];
         add_typed_shares(
             &mut shares,
+            "",
             &[
                 // Discovered already; the typed name is the one it was docked under.
                 share("smb://nas/My Share"),
@@ -341,6 +343,17 @@ mod tests {
         );
         let uris: Vec<&str> = shares.iter().map(|s| s.uri.as_str()).collect();
         assert_eq!(uris, ["smb://nas/My Share", "nfs://nas/export"]);
+    }
+
+    #[test]
+    fn test_typed_share_does_not_rename_a_permanently_docked_one() {
+        let mut discovered = share_from_address("nfs://nas/export").unwrap();
+        discovered.display_name = "Backups".to_string();
+        let mut shares = vec![discovered];
+        let fstab = "nas:/export /mnt/backups nfs _netdev 0 0  # drivedock:backups\n";
+        add_typed_shares(&mut shares, fstab, &[share_from_address("nfs://nas/export").unwrap()]);
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].display_name, "Backups");
     }
 
     #[test]

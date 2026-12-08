@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use libadwaita as adw;
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::dock::{self, DockResult, Os};
 use crate::mount_table::read_proc_mounts;
@@ -105,7 +105,8 @@ fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connec
         .filter_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             let (other, dir, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
-            let uses_name = dir == mount_point || line.ends_with(&tag);
+            // Compared as paths: fstab may write `/mnt/name/`.
+            let uses_name = Path::new(dir) == Path::new(&mount_point) || line.ends_with(&tag);
             (uses_name && fs_type != "autofs").then(|| other.replace("\\040", " "))
         })
         .find(|other| *other != source);
@@ -506,7 +507,7 @@ mod tests {
         let taken = |source: &str| Connect::NameTaken(source.into());
         let local = "/dev/sdb1 /mnt/media ext4 rw 0 0\n";
         assert_eq!(check_connect(&share, local, ""), taken("/dev/sdb1"));
-        let untagged = "UUID=12 /mnt/media ext4 defaults 0 2\n";
+        let untagged = "UUID=12 /mnt/media/ ext4 defaults 0 2\n";
         assert_eq!(check_connect(&share, "", untagged), taken("UUID=12"));
         // systemd's automount placeholder; the share's own fstab line is what counts.
         let automount = "systemd-1 /mnt/media autofs rw 0 0\n";
