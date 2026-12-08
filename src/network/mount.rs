@@ -14,7 +14,8 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use crate::dock::{self, DockResult, Os};
-use crate::network::discover::{mount_source_from_uri, NetworkShare};
+use crate::mount_table::{network_mounts, read_proc_mounts};
+use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
@@ -77,6 +78,54 @@ pub(crate) fn is_persisted(fstab: &str, share_name: &str) -> bool {
 
 fn mount_point_for(share: &NetworkShare) -> String {
     format!("/mnt/{}", slugify(&share.display_name))
+}
+
+/// What connecting to a typed share should do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Connect {
+    Dock,
+    DockedAt(PathBuf),
+    /// Another source, given here, already uses this share's name. Listing the share
+    /// would let its row replace that one's mount, credentials and fstab entry.
+    NameTaken(String),
+}
+
+/// Decide from `/proc/mounts` and `/etc/fstab` contents what connecting to `share`
+/// should do.
+fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connect {
+    let source = mount_source_from_uri(&share.uri).unwrap_or_default();
+    let mount_point = mount_point_for(share);
+    let tag = format!("# drivedock:{}", slugify(&share.display_name));
+
+    let mounted = network_mounts(proc_mounts)
+        .filter(|(_, dir)| *dir == mount_point)
+        .map(|(other, _)| other.to_string());
+    let persisted = fstab
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && line.ends_with(&tag))
+        // The helper writes the spaces of a source as `\040`.
+        .filter_map(|line| line.split_ascii_whitespace().next())
+        .map(|field| field.replace("\\040", " "));
+    if let Some(other) = mounted.chain(persisted).find(|other| *other != source) {
+        return Connect::NameTaken(other);
+    }
+
+    match network_mount_point(proc_mounts, &share.uri) {
+        Some(dir) => Connect::DockedAt(dir),
+        None => Connect::Dock,
+    }
+}
+
+/// `check_connect` against the running system.
+pub fn connect_check(share: &NetworkShare) -> Result<Connect> {
+    let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
+    let fstab = match std::fs::read_to_string("/etc/fstab") {
+        Ok(fstab) => fstab,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("failed to read /etc/fstab"),
+    };
+    Ok(check_connect(share, &proc_mounts, &fstab))
 }
 
 /// Locate the privileged helper binary's absolute path.
@@ -422,6 +471,22 @@ mod tests {
         assert!(!is_persisted(fstab, "media"), "prefix of another slug");
         assert!(!is_persisted(fstab, "old"), "commented-out entry");
         assert!(!is_persisted(fstab, "music"));
+    }
+
+    #[test]
+    fn test_connecting_leaves_docked_and_clashing_shares_alone() {
+        let share = |address| crate::network::share_from_address(address).unwrap();
+        let proc_mounts = "//nas1/media /mnt/media cifs rw 0 0\n\
+             //nas1/tv /srv/tv cifs rw 0 0\n";
+        let fstab = "//nas1/My\\040Music /mnt/mymusic cifs _netdev 0 0  # drivedock:mymusic\n";
+        let check = |address| check_connect(&share(address), proc_mounts, fstab);
+
+        assert_eq!(check("smb://nas1/media"), Connect::DockedAt("/mnt/media".into()));
+        assert_eq!(check("smb://nas1/tv"), Connect::DockedAt("/srv/tv".into()));
+        assert_eq!(check("smb://nas2/media"), Connect::NameTaken("//nas1/media".into()));
+        assert_eq!(check("smb://nas2/My Music"), Connect::NameTaken("//nas1/My Music".into()));
+        assert_eq!(check("smb://nas1/My Music"), Connect::Dock);
+        assert_eq!(check("smb://nas2/films"), Connect::Dock);
     }
 
     #[test]

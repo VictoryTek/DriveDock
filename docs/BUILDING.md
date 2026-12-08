@@ -78,13 +78,16 @@ libadwaita-1-dev libglib2.0-dev` on Debian/Ubuntu).
 
 The project follows a clean modular architecture, narrowed to: list local drives +
 network shares, mount ("dock"), unmount ("undock"), a per-item "permanently dock"
-toggle, and opening a mounted one in the file manager.
+toggle, and opening a mounted one in the file manager. A share discovery misses can be
+connected to by typing its address.
 
 ```
 src/
 ├── main.rs           # Entry point, GTK application setup
 ├── ui/
 │   ├── mod.rs
+│   ├── connect.rs    # Dialog taking a share's address (smb:// or nfs://)
+│   ├── refresh.rs    # Keeping the Drives list up to date
 │   └── window.rs     # Main window: Drives section (local + network) + Status section
 ├── system/
 │   ├── mod.rs

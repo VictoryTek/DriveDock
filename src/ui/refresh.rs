@@ -137,7 +137,7 @@ impl Refresher {
         });
     }
 
-    /// Mark `key` (a device or share URI) as being operated on. Dropping the returned
+    /// Mark `key` (a device or share source) as being operated on. Dropping the returned
     /// guard refreshes, and the key stays busy until that refresh starts: a row built
     /// from state read earlier must not offer to start the operation again.
     pub fn busy(&self, key: &str) -> Busy {

@@ -41,6 +41,12 @@ pub struct NetworkShare {
 }
 
 impl NetworkShare {
+    /// Identifies the share while an operation runs on it. Two spellings of one URI
+    /// (typed and discovered) have the same key.
+    pub fn busy_key(&self) -> String {
+        mount_source_from_uri(&self.uri).unwrap_or_else(|| self.uri.clone())
+    }
+
     fn protocol_from_uri(uri: &str) -> String {
         let scheme = uri.split(':').next().unwrap_or("").to_ascii_uppercase();
         match scheme.as_str() {
@@ -177,12 +183,13 @@ pub(crate) fn is_network_uri(uri: &str) -> bool {
 }
 
 /// The share at an address the user typed, such as `smb://nas.local/media`, named after
-/// the last part of its path, as discovery names shares. The error is shown to the user.
+/// the last part of its path, as discovery names shares ("<part> on <host>" if that part
+/// cannot name a mount point). The error is shown to the user.
 pub fn share_from_address(address: &str) -> Result<NetworkShare, &'static str> {
     const EXPECTED: &str = "Enter an address such as smb://server/share or nfs://server/export";
     let (scheme, rest) = address.trim().split_once("://").ok_or(EXPECTED)?;
     let scheme = scheme.to_ascii_lowercase();
-    if !["smb", "cifs", "nfs"].contains(&scheme.as_str()) {
+    if !matches!(NetworkShare::protocol_from_uri(&scheme).as_str(), "SMB" | "NFS") {
         return Err("Only smb:// and nfs:// shares can be docked");
     }
     let mut parts = rest.split('/');
@@ -256,7 +263,7 @@ fn percent_decode(segment: &str) -> Option<String> {
 
 /// Where `uri` has a real kernel `cifs`/`cifs2`/`nfs`/`nfs4` mount, per a
 /// `/proc/mounts` snapshot.
-fn network_mount_point(proc_mounts: &str, uri: &str) -> Option<PathBuf> {
+pub(crate) fn network_mount_point(proc_mounts: &str, uri: &str) -> Option<PathBuf> {
     let source = mount_source_from_uri(uri)?;
     network_mounts(proc_mounts)
         .find(|(mount_source, _)| *mount_source == source)
