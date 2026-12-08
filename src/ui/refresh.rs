@@ -10,18 +10,20 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// The rows of the Drives group: local drives, then network shares. Each part is
-/// replaced on its own, so a slow network scan does not hold back a plugged-in drive.
+/// scanned and replaced on its own, so a slow network scan does not hold back a
+/// plugged-in drive.
 ///
 /// libadwaita keeps rows inside internal widgets, so they cannot be found again by
 /// walking the group's children.
 pub struct DriveRows {
     group: adw::PreferencesGroup,
-    /// Shown when a scan has ended with neither drives nor shares.
+    /// Shown when both scans have ended with neither drives nor shares.
     placeholder: gtk::Widget,
     local: RefCell<Vec<gtk::Widget>>,
     network: RefCell<Vec<gtk::Widget>>,
     shown: RefCell<Vec<gtk::Widget>>,
-    scanned: Cell<bool>,
+    local_scanned: Cell<bool>,
+    network_scanned: Cell<bool>,
 }
 
 impl DriveRows {
@@ -32,18 +34,20 @@ impl DriveRows {
             local: Default::default(),
             network: Default::default(),
             shown: Default::default(),
-            scanned: Cell::new(false),
+            local_scanned: Cell::new(false),
+            network_scanned: Cell::new(false),
         }
     }
 
     pub fn show_local(&self, rows: Vec<gtk::Widget>) {
         self.local.replace(rows);
+        self.local_scanned.set(true);
         self.show();
     }
 
     pub fn show_network(&self, rows: Vec<gtk::Widget>) {
         self.network.replace(rows);
-        self.scanned.set(true);
+        self.network_scanned.set(true);
         self.show();
     }
 
@@ -53,7 +57,7 @@ impl DriveRows {
         }
         let mut rows = self.local.borrow().clone();
         rows.extend(self.network.borrow().iter().cloned());
-        if rows.is_empty() && self.scanned.get() {
+        if rows.is_empty() && self.local_scanned.get() && self.network_scanned.get() {
             rows.push(self.placeholder.clone());
         }
         for row in &rows {
