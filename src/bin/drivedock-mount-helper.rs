@@ -14,8 +14,9 @@
 //!   credentials are present, then `mount.cifs`/`mount.nfs` (idempotent: no-op if
 //!   already mounted per `/proc/mounts`).
 //! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted).
-//! - `persist`: idempotent `/etc/fstab` read-modify-write (flock + atomic rename),
-//!   appending a `# drivedock:<slug>`-tagged line.
+//! - `persist`: write the credentials file if credentials are present, then an
+//!   idempotent `/etc/fstab` read-modify-write (flock + atomic rename), appending a
+//!   `# drivedock:<slug>`-tagged line.
 //! - `unpersist`: inverse of `persist`; also deletes the credentials file.
 //!
 //! All decision logic (slug sanitization, fstab line generation/matching, the
@@ -120,7 +121,7 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
 
     let mut cred_path: Option<PathBuf> = None;
-    if request.username.is_some() || request.password.is_some() {
+    if has_credentials(request) {
         cred_path = Some(write_credentials_file(request, slug)?);
     }
 
@@ -229,7 +230,12 @@ fn cmd_unmount(request: &Request) -> Result<(), String> {
 
 fn cmd_persist(request: &Request, slug: &str) -> Result<(), String> {
     let cred_path = PathBuf::from(CREDENTIALS_DIR).join(format!("{slug}.cred"));
-    let cred_path = cred_path.exists().then(|| cred_path.display().to_string());
+    let cred_path = match persist_credentials_action(request, cred_path.exists()) {
+        CredentialsAction::Write => Some(write_credentials_file(request, slug)?),
+        CredentialsAction::Reuse => Some(cred_path),
+        CredentialsAction::Omit => None,
+    };
+    let cred_path = cred_path.map(|path| path.display().to_string());
 
     let new_line = build_fstab_line(
         &request.source,
@@ -473,6 +479,34 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
     Err(format!(
         "could not locate '{name}' in any of {BIN_CANDIDATE_DIRS:?}"
     ))
+}
+
+/// What `persist` does about the share's credentials file.
+#[derive(Debug, PartialEq, Eq)]
+enum CredentialsAction {
+    Write,
+    Reuse,
+    Omit,
+}
+
+fn has_credentials(request: &Request) -> bool {
+    request.username.is_some() || request.password.is_some()
+}
+
+/// Supplied credentials replace the share's file. Blank ones (the GUI dialog sends
+/// empty strings) are written only if there is no file, so they never wipe a saved
+/// password.
+fn persist_credentials_action(request: &Request, existing_file: bool) -> CredentialsAction {
+    let blank = [&request.username, &request.password]
+        .iter()
+        .all(|v| v.as_deref().unwrap_or("").is_empty());
+    if has_credentials(request) && !(blank && existing_file) {
+        CredentialsAction::Write
+    } else if existing_file {
+        CredentialsAction::Reuse
+    } else {
+        CredentialsAction::Omit
+    }
 }
 
 /// Build the `/etc/fstab` line for a network share mount, tagged with
@@ -830,6 +864,38 @@ mod tests {
                 assert!(validate_request(&request).is_err(), "field {field}: {bad:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_persist_writes_supplied_credentials() {
+        let mut request = cifs_request();
+        request.username = Some("jane".to_string());
+        request.password = Some("secret".to_string());
+        for existing_file in [false, true] {
+            assert_eq!(
+                persist_credentials_action(&request, existing_file),
+                CredentialsAction::Write
+            );
+        }
+    }
+
+    #[test]
+    fn test_persist_without_credentials_reuses_existing_file_only() {
+        let request = cifs_request();
+        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Reuse);
+        assert_eq!(persist_credentials_action(&request, false), CredentialsAction::Omit);
+    }
+
+    #[test]
+    fn test_persist_blank_credentials_never_replace_existing_file() {
+        let mut request = cifs_request();
+        request.username = Some(String::new());
+        request.password = Some(String::new());
+        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Reuse);
+        assert_eq!(persist_credentials_action(&request, false), CredentialsAction::Write);
+
+        request.password = Some("secret".to_string());
+        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Write);
     }
 
     #[test]
