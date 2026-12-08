@@ -526,8 +526,8 @@ fn persist_credentials_action(request: &Request, existing_file: bool) -> Credent
     }
 }
 
-/// The `-o` argument for `mount.cifs`/`mount.nfs`. `FORCED_OPTIONS` come last,
-/// because both binaries let a later option override an earlier one.
+/// The options of a mount or fstab entry. `FORCED_OPTIONS` follow the caller's,
+/// because `mount.cifs`/`mount.nfs` let a later option override an earlier one.
 fn mount_options(options: &str, cred_path: Option<&Path>) -> String {
     let mut opts: Vec<String> = Vec::new();
     if !options.is_empty() {
@@ -543,8 +543,7 @@ fn mount_options(options: &str, cred_path: Option<&Path>) -> String {
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
 /// `_netdev` is always included, and is mandatory (without it, systemd's fstab
-/// generator does not order the mount after network availability), as are
-/// `FORCED_OPTIONS`.
+/// generator does not order the mount after network availability).
 fn build_fstab_line(
     source: &str,
     mount_point: &str,
@@ -553,25 +552,15 @@ fn build_fstab_line(
     cred_path: Option<&str>,
     slug: &str,
 ) -> String {
-    let mut opts: Vec<String> = options
-        .split(',')
-        .map(|o| o.trim())
-        .filter(|o| !o.is_empty())
-        .map(|o| o.to_string())
-        .collect();
-    if let Some(cred_path) = cred_path {
-        opts.push(format!("credentials={cred_path}"));
+    let mut opts = mount_options(options, cred_path.map(Path::new));
+    if !opts.split(',').any(|o| o == "_netdev") {
+        opts.push_str(",_netdev");
     }
-    if !opts.iter().any(|o| o == "_netdev") {
-        opts.push("_netdev".to_string());
-    }
-    opts.extend(FORCED_OPTIONS.iter().map(|o| o.to_string()));
-    let opts_str = opts.join(",");
 
     // fstab splits fields on spaces and decodes `\040` back into one.
     let source = source.replace(' ', "\\040");
 
-    format!("{source} {mount_point} {fs_type} {opts_str} 0 0  # drivedock:{slug}")
+    format!("{source} {mount_point} {fs_type} {opts} 0 0  # drivedock:{slug}")
 }
 
 /// Remove any pre-existing line tagged `# drivedock:<slug>` from `fstab_contents`,
@@ -663,7 +652,7 @@ mod tests {
         let line = build_fstab_line("//fileserver/My Share", "/mnt/myshare", "cifs", "", None, "myshare");
         assert_eq!(
             line,
-            "//fileserver/My\\040Share /mnt/myshare cifs _netdev,nosuid,nodev 0 0  # drivedock:myshare"
+            "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev 0 0  # drivedock:myshare"
         );
     }
 
@@ -704,7 +693,7 @@ mod tests {
         let line = build_fstab_line("host:/export", "/mnt/nfs-share", "nfs", "ro", None, "nfs-share");
         assert_eq!(
             line,
-            "host:/export /mnt/nfs-share nfs ro,_netdev,nosuid,nodev 0 0  # drivedock:nfs-share"
+            "host:/export /mnt/nfs-share nfs ro,nosuid,nodev,_netdev 0 0  # drivedock:nfs-share"
         );
     }
 
