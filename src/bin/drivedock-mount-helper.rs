@@ -21,10 +21,10 @@
 //!
 //! All decision logic (slug sanitization, fstab line generation/matching, the
 //! `/proc/mounts` idempotency check) is implemented as pure functions, unit-tested
-//! below. The privileged I/O itself (mkdir, file writes as root, `flock`, `mount(2)`
-//! via `mount.cifs`/`mount.nfs`, atomic `rename()`) cannot be exercised via `cargo
-//! test` (needs root + a real mountable target) - this is a documented testing
-//! boundary, not a defect.
+//! below, as is the locked rewrite (against temporary files). The privileged I/O
+//! itself (mkdir, file writes as root, `mount(2)` via `mount.cifs`/`mount.nfs`)
+//! cannot be exercised via `cargo test` (needs root + a real mountable target) -
+//! this is a documented testing boundary, not a defect.
 
 use serde::Deserialize;
 use std::ffi::OsStr;
@@ -50,6 +50,9 @@ const ALLOWED_FS_TYPES: &[&str] = &["cifs", "nfs", "nfs4"];
 
 const CREDENTIALS_DIR: &str = "/etc/drivedock/credentials";
 const FSTAB_PATH: &str = "/etc/fstab";
+/// Locked while rewriting fstab. fstab itself cannot be the lock, because each
+/// rewrite replaces it with a new file. `/run` is writable by root only.
+const FSTAB_LOCK_PATH: &str = "/run/drivedock-fstab.lock";
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -269,39 +272,62 @@ fn cmd_unpersist(_request: &Request, slug: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Acquire an exclusive `flock` on `/etc/fstab`, read its contents, run `transform`
-/// over them, and atomically replace the file (temp file in `/etc/` + `rename()`).
-/// This I/O is not unit-tested (requires root + `/etc/fstab` access); `transform`
-/// itself should be a pure function tested independently.
+/// Run `transform` over `/etc/fstab` and replace the file with the result.
 fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .read(true)
+    rewrite_locked(Path::new(FSTAB_PATH), Path::new(FSTAB_LOCK_PATH), transform)
+}
+
+/// Holding an exclusive `flock` on `lock_path`, read `path`, run `transform` over
+/// its contents, and replace it atomically (temp file + `rename()`). The temp file
+/// and then the directory are synced, so a crash leaves the old or the new file.
+fn rewrite_locked(
+    path: &Path,
+    lock_path: &Path,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<(), String> {
+    let shown = path.display();
+    let lock = OpenOptions::new()
         .write(true)
         .create(true)
-        .open(FSTAB_PATH)
-        .map_err(|e| format!("failed to open {FSTAB_PATH}: {e}"))?;
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
 
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid, open file descriptor owned by `file` for the
-    // duration of this call; `flock` operates only on that fd.
-    let lock_result = unsafe { libc::flock(fd, libc::LOCK_EX) };
+    // SAFETY: the fd is valid and owned by `lock` for the duration of this call;
+    // `flock` operates only on that fd.
+    let lock_result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
     if lock_result != 0 {
         return Err(format!(
-            "failed to lock {FSTAB_PATH}: {}",
+            "failed to lock {}: {}",
+            lock_path.display(),
             std::io::Error::last_os_error()
         ));
     }
 
-    let contents =
-        fs::read_to_string(FSTAB_PATH).map_err(|e| format!("failed to read {FSTAB_PATH}: {e}"))?;
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {shown}: {e}")),
+    };
     let updated = transform(&contents);
 
-    let tmp_path = format!("{FSTAB_PATH}.drivedock.tmp");
-    fs::write(&tmp_path, &updated).map_err(|e| format!("failed to write {tmp_path}: {e}"))?;
-    fs::rename(&tmp_path, FSTAB_PATH)
-        .map_err(|e| format!("failed to replace {FSTAB_PATH}: {e}"))?;
+    let tmp_path = format!("{shown}.drivedock.tmp");
+    fs::File::create(&tmp_path)
+        .and_then(|mut tmp| {
+            tmp.write_all(updated.as_bytes())?;
+            tmp.sync_all()
+        })
+        .map_err(|e| format!("failed to write {tmp_path}: {e}"))?;
+    fs::rename(&tmp_path, path).map_err(|e| format!("failed to replace {shown}: {e}"))?;
 
-    // Lock is released implicitly when `file` is dropped (closing the fd).
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{shown} has no parent directory"))?;
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("failed to sync {}: {e}", dir.display()))?;
+
+    // Lock is released implicitly when `lock` is dropped (closing the fd).
     Ok(())
 }
 
@@ -902,5 +928,46 @@ mod tests {
     fn test_resolve_binary_missing_returns_err() {
         // A name that will not exist in any candidate directory in the test sandbox.
         assert!(resolve_binary("definitely-not-a-real-binary-xyz").is_err());
+    }
+
+    /// A fresh directory holding an `fstab` path and a lock path.
+    fn fstab_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drivedock-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.join("fstab"), dir.join("fstab.lock"))
+    }
+
+    #[test]
+    fn test_concurrent_rewrites_keep_every_line() {
+        let (fstab, lock) = fstab_fixture("concurrent");
+        fs::write(&fstab, "# existing\n").unwrap();
+
+        let writers: Vec<_> = (0..16)
+            .map(|writer| {
+                let (fstab, lock) = (fstab.clone(), lock.clone());
+                std::thread::spawn(move || {
+                    for n in 0..25 {
+                        rewrite_locked(&fstab, &lock, |old| format!("{old}line-{writer}-{n}\n"))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        let failed = writers.into_iter().filter_map(|w| w.join().err()).count();
+
+        assert_eq!(failed, 0, "writers failed");
+        assert_eq!(fs::read_to_string(&fstab).unwrap().lines().count(), 1 + 16 * 25);
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_rewrite_creates_a_missing_file() {
+        let (fstab, lock) = fstab_fixture("missing");
+
+        rewrite_locked(&fstab, &lock, |old| format!("{old}line\n")).unwrap();
+
+        assert_eq!(fs::read_to_string(&fstab).unwrap(), "line\n");
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 }
