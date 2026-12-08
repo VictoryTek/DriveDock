@@ -53,6 +53,12 @@ pub fn network_config_snippet_message(
     fs_type: &str,
     credentials_path: &str,
 ) -> String {
+    // The share name comes from the server, so keep it from ending the Nix string or
+    // starting an interpolation. The other values are built by DriveDock.
+    let source = source
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
     format!(
         "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
          /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
@@ -64,6 +70,18 @@ pub fn network_config_snippet_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_network_config_snippet_escapes_nix_string_syntax() {
+        // A share name is chosen by the server; it must stay inert inside the snippet.
+        let msg = network_config_snippet_message(
+            "/mnt/share",
+            "//fileserver/a\"; ${builtins.abort 1} \\",
+            "cifs",
+            "/etc/drivedock/credentials/share.cred",
+        );
+        assert!(msg.contains(r#"device = "//fileserver/a\"; \${builtins.abort 1} \\";"#));
+    }
 
     #[test]
     fn test_network_config_snippet_includes_source_and_credentials() {
