@@ -12,8 +12,10 @@
 //! Subcommands:
 //! - `mount`: mkdir -p the mount point, write a 0600 root:root credentials file if
 //!   credentials are present, then `mount.cifs`/`mount.nfs` (idempotent: no-op if
-//!   already mounted per `/proc/mounts`).
-//! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted).
+//!   already mounted per `/proc/mounts`). A failed mount deletes the credentials file
+//!   unless `/etc/fstab` uses it.
+//! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted), then
+//!   delete its credentials file unless `/etc/fstab` uses it.
 //! - `persist`: write the credentials file if credentials are present, then an
 //!   idempotent `/etc/fstab` read-modify-write (flock + atomic rename), appending a
 //!   `# drivedock:<slug>`-tagged line.
@@ -132,9 +134,22 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     fs::create_dir_all(mount_point)
         .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
 
-    let mut cred_path: Option<PathBuf> = None;
-    if has_credentials(request) {
-        cred_path = Some(write_credentials_file(request, slug)?);
+    let cred_path = has_credentials(request).then(|| credentials_path(slug));
+    mount_share(request, cred_path.as_deref()).map_err(|error| {
+        let cleanup = cred_path
+            .as_deref()
+            .map_or(Ok(()), |path| remove_unused_credentials(Path::new(FSTAB_PATH), path));
+        match cleanup {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; {cleanup}"),
+        }
+    })
+}
+
+/// Write the credentials file at `cred_path`, if any, and mount the share with it.
+fn mount_share(request: &Request, cred_path: Option<&Path>) -> Result<(), String> {
+    if let Some(cred_path) = cred_path {
+        write_credentials_file(request, cred_path)?;
     }
 
     let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
@@ -143,7 +158,7 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let options = mount_options(&request.options, cred_path.as_deref());
+    let options = mount_options(&request.options, cred_path);
 
     let binary = match request.fs_type.as_str() {
         "cifs" => resolve_binary("mount.cifs")?,
@@ -171,11 +186,14 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_credentials_file(request: &Request, slug: &str) -> Result<PathBuf, String> {
+fn credentials_path(slug: &str) -> PathBuf {
+    PathBuf::from(CREDENTIALS_DIR).join(format!("{slug}.cred"))
+}
+
+fn write_credentials_file(request: &Request, path: &Path) -> Result<(), String> {
     fs::create_dir_all(CREDENTIALS_DIR)
         .map_err(|e| format!("failed to create {CREDENTIALS_DIR}: {e}"))?;
 
-    let path = PathBuf::from(CREDENTIALS_DIR).join(format!("{slug}.cred"));
     let contents = format!(
         "username={}\npassword={}\ndomain={}\n",
         request.username.as_deref().unwrap_or(""),
@@ -194,12 +212,36 @@ fn write_credentials_file(request: &Request, slug: &str) -> Result<PathBuf, Stri
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
     file.write_all(contents.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
 
-    Ok(path)
+    Ok(())
+}
+
+/// Delete the credentials file at `cred_path` unless an entry of `fstab_path` uses it,
+/// which would then need it at boot.
+fn remove_unused_credentials(fstab_path: &Path, cred_path: &Path) -> Result<(), String> {
+    let fstab = read_or_empty(fstab_path)?;
+    if fstab_uses_credentials(&fstab, &cred_path.display().to_string()) {
+        return Ok(());
+    }
+    match fs::remove_file(cred_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("failed to delete {}: {e}", cred_path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The contents of `path`, empty if there is no such file.
+fn read_or_empty(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +249,24 @@ fn write_credentials_file(request: &Request, slug: &str) -> Result<PathBuf, Stri
 // ---------------------------------------------------------------------------
 
 fn cmd_unmount(request: &Request) -> Result<(), String> {
+    unmount_share(request)?;
+    // The kernel does not need the file once mounted; only an fstab entry does.
+    match mount_point_credentials(&request.mount_point) {
+        Some(cred_path) => remove_unused_credentials(Path::new(FSTAB_PATH), &cred_path)
+            .map_err(|e| format!("unmounted, but {e}")),
+        None => Ok(()),
+    }
+}
+
+/// The credentials file of the share mounted at `mount_point`, going by the directory
+/// name: `mount` names both after the share's slug. The unmount request's `share_name`
+/// may differ, if the share was docked under another name.
+fn mount_point_credentials(mount_point: &str) -> Option<PathBuf> {
+    let name = Path::new(mount_point).file_name()?.to_str()?;
+    (slugify(name) == name).then(|| credentials_path(name))
+}
+
+fn unmount_share(request: &Request) -> Result<(), String> {
     let mounts = read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))?;
     if !is_mounted(&mounts, &request.mount_point, &request.source) {
         // Idempotent no-op.
@@ -233,9 +293,12 @@ fn cmd_unmount(request: &Request) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn cmd_persist(request: &Request, slug: &str) -> Result<(), String> {
-    let cred_path = PathBuf::from(CREDENTIALS_DIR).join(format!("{slug}.cred"));
+    let cred_path = credentials_path(slug);
     let cred_path = match persist_credentials_action(request, cred_path.exists()) {
-        CredentialsAction::Write => Some(write_credentials_file(request, slug)?),
+        CredentialsAction::Write => {
+            write_credentials_file(request, &cred_path)?;
+            Some(cred_path)
+        }
         CredentialsAction::Reuse => Some(cred_path),
         CredentialsAction::Omit => None,
     };
@@ -265,7 +328,7 @@ fn cmd_persist(request: &Request, slug: &str) -> Result<(), String> {
 fn cmd_unpersist(_request: &Request, slug: &str) -> Result<(), String> {
     with_locked_fstab(|contents| strip_tagged_line(contents, slug))?;
 
-    let cred_path = PathBuf::from(CREDENTIALS_DIR).join(format!("{slug}.cred"));
+    let cred_path = credentials_path(slug);
     if cred_path.exists() {
         fs::remove_file(&cred_path)
             .map_err(|e| format!("failed to delete {}: {e}", cred_path.display()))?;
@@ -305,11 +368,7 @@ fn rewrite_locked(
         ));
     }
 
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("failed to read {shown}: {e}")),
-    };
+    let contents = read_or_empty(path)?;
     let updated = transform(&contents);
 
     let tmp_path = format!("{shown}.drivedock.tmp");
@@ -561,6 +620,20 @@ fn build_fstab_line(
     let source = source.replace(' ', "\\040");
 
     format!("{source} {mount_point} {fs_type} {opts} 0 0  # drivedock:{slug}")
+}
+
+/// Whether an active entry of `fstab` mounts with the credentials file at `cred_path`.
+/// Judged by the option rather than the `# drivedock:` tag, which the lines NixOS
+/// generates from `fileSystems` do not carry.
+fn fstab_uses_credentials(fstab: &str, cred_path: &str) -> bool {
+    fstab
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_ascii_whitespace().nth(3))
+        .flat_map(|options| options.split(','))
+        .filter_map(|option| option.split_once('='))
+        .any(|(key, value)| matches!(key, "credentials" | "cred") && value == cred_path)
 }
 
 /// Remove any pre-existing line tagged `# drivedock:<slug>` from `fstab_contents`,
@@ -970,6 +1043,71 @@ mod tests {
     fn test_resolve_binary_missing_returns_err() {
         // A name that will not exist in any candidate directory in the test sandbox.
         assert!(resolve_binary("definitely-not-a-real-binary-xyz").is_err());
+    }
+
+    #[test]
+    fn test_fstab_uses_credentials_only_for_active_entries_naming_the_file() {
+        let cred = "/etc/drivedock/credentials/media.cred";
+        // As written by `persist`, and as NixOS generates it from `fileSystems` (no tag).
+        for fstab in [
+            "//fs/media /mnt/media cifs credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev,_netdev 0 0  # drivedock:media\n",
+            "UUID=1 / ext4 defaults 0 1\n//fs/media\t/mnt/media\tcifs\t_netdev,credentials=/etc/drivedock/credentials/media.cred\t0\t0\n",
+            "//fs/media /mnt/media cifs cred=/etc/drivedock/credentials/media.cred 0 0\n",
+        ] {
+            assert!(fstab_uses_credentials(fstab, cred), "{fstab:?}");
+        }
+        for fstab in [
+            "",
+            "# //fs/media /mnt/media cifs credentials=/etc/drivedock/credentials/media.cred 0 0\n",
+            "  #//fs/media /mnt/media cifs credentials=/etc/drivedock/credentials/media.cred 0 0\n",
+            "//fs/media2 /mnt/media2 cifs credentials=/etc/drivedock/credentials/media2.cred 0 0  # drivedock:media2\n",
+            "//fs/media /mnt/media cifs nosuid,nodev 0 0  # credentials=/etc/drivedock/credentials/media.cred\n",
+        ] {
+            assert!(!fstab_uses_credentials(fstab, cred), "{fstab:?}");
+        }
+    }
+
+    #[test]
+    fn test_unused_credentials_are_removed_and_used_ones_kept() {
+        let (fstab, _) = fstab_fixture("credentials");
+        let cred = fstab.with_file_name("media.cred");
+        let entry = format!("//fs/media /mnt/media cifs credentials={} 0 0\n", cred.display());
+
+        fs::write(&cred, "password=secret\n").unwrap();
+        fs::write(&fstab, entry).unwrap();
+        remove_unused_credentials(&fstab, &cred).unwrap();
+        assert!(cred.exists(), "an fstab entry still uses it");
+
+        fs::write(&fstab, "UUID=1 / ext4 defaults 0 1\n").unwrap();
+        remove_unused_credentials(&fstab, &cred).unwrap();
+        assert!(!cred.exists(), "no entry uses it");
+
+        // Nothing left to remove is not an error.
+        remove_unused_credentials(&fstab, &cred).unwrap();
+
+        fs::write(&cred, "password=secret\n").unwrap();
+        fs::remove_file(&fstab).unwrap();
+        remove_unused_credentials(&fstab, &cred).unwrap();
+        assert!(!cred.exists(), "no fstab at all");
+
+        // An unreadable fstab may still use it.
+        fs::write(&cred, "password=secret\n").unwrap();
+        fs::create_dir(&fstab).unwrap();
+        assert!(remove_unused_credentials(&fstab, &cred).is_err());
+        assert!(cred.exists());
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_unmount_finds_the_credentials_named_after_the_mount_point() {
+        assert_eq!(
+            mount_point_credentials("/mnt/media-fs_1"),
+            Some(PathBuf::from("/etc/drivedock/credentials/media-fs_1.cred"))
+        );
+        // `mount` never uses such a directory, so no file belongs to it.
+        for mount_point in ["/mnt/Media", "/mnt/my.share"] {
+            assert_eq!(mount_point_credentials(mount_point), None, "{mount_point}");
+        }
     }
 
     /// A fresh directory holding an `fstab` path and a lock path.
