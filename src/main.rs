@@ -1,4 +1,5 @@
 mod dock;
+mod mount_table;
 mod network;
 mod system;
 mod udisks;
