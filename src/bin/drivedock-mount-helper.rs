@@ -401,16 +401,12 @@ fn validate_options(options: &str) -> Result<(), String> {
 /// Validate that `source` is a single fstab field of the form `fs_type` expects:
 /// `//host/share` for CIFS, `host:/export` for NFS. The shape check also stops a
 /// leading `-` from being read as a flag by the mount binary. The share path may hold
-/// spaces (`build_fstab_line` escapes them); other whitespace, control characters and
-/// `\`, which introduces fstab escapes, are rejected.
+/// spaces (fstab splits only on the ASCII one, which `build_fstab_line` escapes), the
+/// host may not. Control characters and `\`, which introduces fstab escapes, are
+/// rejected.
 fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
-    if source
-        .chars()
-        .any(|c| (c.is_whitespace() && c != ' ') || c.is_control() || c == '\\')
-    {
-        return Err(
-            "must not contain whitespace other than spaces, control characters or '\\'".to_string(),
-        );
+    if source.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("must not contain control characters or '\\'".to_string());
     }
     // mount.cifs pastes the share path into its comma-separated option string, so a
     // comma there would add options that bypass the allow-list.
@@ -427,7 +423,7 @@ fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
     };
     match host {
         Some(host)
-            if !host.is_empty() && !host.starts_with(['-', '/', '#']) && !host.contains(' ') =>
+            if !host.is_empty() && !host.starts_with(['-', '/', '#']) && !host.contains(char::is_whitespace) =>
         {
             Ok(())
         }
@@ -793,6 +789,8 @@ mod tests {
             ("cifs", "//fileserver/My Share"),
             ("cifs", "//fileserver/Café"),
             ("nfs", "fileserver:/my export"),
+            ("cifs", "//fileserver/My\u{3000}Share"),
+            ("cifs", "//fileserver/me\u{a0}dia"),
         ];
         for (fs_type, source) in accepted {
             let mut request = cifs_request();
@@ -807,7 +805,7 @@ mod tests {
             ("cifs", "/dev/sda1"),
             ("cifs", "-oremount"),
             ("cifs", "//file server/media"),
-            ("cifs", "//fileserver/me\u{a0}dia"),
+            ("cifs", "//file\u{3000}server/media"),
             ("nfs", "file server:/export"),
             ("cifs", "//fileserver/me\tdia"),
             ("cifs", "//fileserver/me\0dia"),
