@@ -55,11 +55,8 @@ mod tests {
         let entry = include_str!("../data/io.github.victorytek.DriveDock.desktop");
         assert_eq!(APP_ID, "io.github.victorytek.DriveDock");
         assert!(gio::Application::id_is_valid(APP_ID));
-        for line in [
-            "Type=Application",
-            "Exec=drivedock",
-            "Icon=io.github.victorytek.DriveDock",
-        ] {
+        let icon = format!("Icon={APP_ID}");
+        for line in ["Type=Application", "Exec=drivedock", &icon] {
             assert!(entry.lines().any(|l| l == line), "missing {line}");
         }
     }
