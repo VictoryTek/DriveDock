@@ -2,6 +2,8 @@ use gtk::prelude::*;
 use gtk::glib;
 use libadwaita as adw;
 use adw::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::dock;
 use crate::network;
@@ -19,6 +21,29 @@ use crate::udisks::Udisks;
 ///    config-snippet guidance when relevant.
 pub struct Window {
     pub window: adw::ApplicationWindow,
+}
+
+/// Call `on_toggle` when a "permanently dock" box is ticked or unticked, handing it
+/// a `revert` that puts the box back if the operation fails.
+fn connect_permanent_toggle(
+    check: &gtk::CheckButton,
+    on_toggle: impl Fn(&gtk::CheckButton, Box<dyn FnOnce()>) + 'static,
+) {
+    let reverting = Rc::new(Cell::new(false));
+    check.connect_toggled(move |check| {
+        if reverting.get() {
+            return;
+        }
+        let previous = !check.is_active();
+        let check_clone = check.clone();
+        let reverting = reverting.clone();
+        let revert = move || {
+            reverting.set(true);
+            check_clone.set_active(previous);
+            reverting.set(false);
+        };
+        on_toggle(check, Box::new(revert));
+    });
 }
 
 /// Handle to the Status section's message widgets, cloned into async closures so
@@ -301,7 +326,7 @@ impl Window {
             let status = status.clone();
             let check_clone = permanent_check.clone();
 
-            permanent_check.connect_toggled(move |check| {
+            connect_permanent_toggle(&permanent_check, move |check, revert| {
                 let Some(mount_point) = mount_point.clone() else {
                     return;
                 };
@@ -336,7 +361,7 @@ impl Window {
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
-                            check_clone.set_active(!enable);
+                            revert();
                         }
                     }
                     check_clone.set_sensitive(true);
@@ -483,7 +508,7 @@ impl Window {
             let status = status.clone();
             let check_clone = permanent_check.clone();
 
-            permanent_check.connect_toggled(move |check| {
+            connect_permanent_toggle(&permanent_check, move |check, revert| {
                 let enable = check.is_active();
                 let share = share.clone();
                 let status = status.clone();
@@ -504,7 +529,7 @@ impl Window {
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
-                            check_clone.set_active(!enable);
+                            revert();
                         }
                     }
                     check_clone.set_sensitive(true);
@@ -602,5 +627,33 @@ impl Window {
     /// Present the window to the user
     pub fn present(&self) {
         self.window.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn test_revert_does_not_run_the_opposite_operation() {
+        // CI has no display; GTK widgets cannot be created there.
+        if gtk::init().is_err() {
+            eprintln!("skipped: no display");
+            return;
+        }
+        let check = gtk::CheckButton::new();
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let requested_in_handler = requested.clone();
+        connect_permanent_toggle(&check, move |check, revert| {
+            requested_in_handler.borrow_mut().push(check.is_active());
+            revert(); // the operation failed
+        });
+
+        check.set_active(true);
+        check.set_active(true);
+
+        assert!(!check.is_active());
+        assert_eq!(*requested.borrow(), [true, true]);
     }
 }
