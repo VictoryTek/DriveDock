@@ -14,7 +14,8 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use udisks2::zbus::zvariant::Value;
+use udisks2::block::BlockProxy;
+use udisks2::zbus::zvariant::{OwnedValue, Value};
 use udisks2::{Client, Object};
 
 /// A thin wrapper around `udisks2::Client`.
@@ -143,13 +144,7 @@ impl Udisks {
             .await
             .map_err(|e| anyhow!("Not a block device: {e}"))?;
 
-        let configuration = block
-            .configuration()
-            .await
-            .map_err(|e| anyhow!("Failed to read configuration: {e}"))?;
-
-        let Some((item_type, details)) = configuration.into_iter().find(|(ty, _)| ty == "fstab")
-        else {
+        let Some((item_type, details)) = fstab_items(&block).await?.into_iter().next() else {
             // Nothing to remove.
             return Ok(());
         };
@@ -172,13 +167,9 @@ impl Udisks {
             .block()
             .await
             .map_err(|e| anyhow!("Not a block device: {e}"))?;
-        let configuration = block
-            .configuration()
-            .await
-            .map_err(|e| anyhow!("Failed to read configuration: {e}"))?;
-        Ok(configuration
+        Ok(fstab_items(&block)
+            .await?
             .into_iter()
-            .filter(|(ty, _)| ty == "fstab")
             .map(|(_, mut details)| {
                 let dir = details
                     .remove("dir")
@@ -195,6 +186,20 @@ impl Udisks {
         let block = object.block().await.ok()?;
         block.id_uuid().await.ok().filter(|u| !u.is_empty())
     }
+}
+
+/// This block device's `fstab` configuration items.
+async fn fstab_items(
+    block: &BlockProxy<'_>,
+) -> Result<Vec<(String, HashMap<String, OwnedValue>)>> {
+    let configuration = block
+        .configuration()
+        .await
+        .map_err(|e| anyhow!("Failed to read configuration: {e}"))?;
+    Ok(configuration
+        .into_iter()
+        .filter(|(ty, _)| ty == "fstab")
+        .collect())
 }
 
 fn str_to_bytes(s: &str) -> Vec<u8> {

@@ -42,7 +42,8 @@ pub struct MountedDrive {
 }
 
 impl MountedDrive {
-    /// Whether the "permanently dock" box may be changed.
+    /// Whether the "permanently dock" box may be changed: only while mounted
+    /// (`is_safe_to_unmount` is false otherwise), and never for a system mount.
     pub fn can_toggle_permanent(&self) -> bool {
         self.is_safe_to_unmount && !self.fstab_dirs.iter().any(|dir| is_critical_mount(dir))
     }
@@ -189,8 +190,8 @@ async fn query_fs_stats(root: &gio::File) -> (Option<u64>, Option<u64>) {
 
 /// Check if a mount point is a critical system mount that must never be unmounted.
 ///
-/// Preserved unchanged in behavior from the pre-pivot implementation - used both
-/// here (to gate the "Dock/Undock" UI affordance) and in `crate::system::unmount`.
+/// Used both here (to gate the "Dock/Undock" and "permanently dock" UI affordances)
+/// and in `crate::system::unmount`.
 pub fn is_critical_mount(mount_point: &std::path::Path) -> bool {
     let critical_paths = ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"];
     // `Path` equality ignores a trailing slash, unlike comparing strings.
