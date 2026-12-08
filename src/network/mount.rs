@@ -430,7 +430,7 @@ mod tests {
             display_name: "Media Fileserver".to_string(),
             uri: "smb://fileserver/media".to_string(),
             protocol: "SMB".to_string(),
-            mounted: false,
+            mount_point: None,
             persisted: false,
         };
         assert_eq!(mount_point_for(&share), "/mnt/mediafileserver");

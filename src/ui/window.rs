@@ -3,6 +3,7 @@ use gtk::glib;
 use libadwaita as adw;
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -299,6 +300,40 @@ impl Window {
             .build()
     }
 
+    /// A row button that opens `mount_point` in the file manager.
+    fn open_button(mount_point: &Path, status: StatusHandle) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .icon_name("folder-open-symbolic")
+            .tooltip_text("Open in Files")
+            .valign(gtk::Align::Center)
+            .css_classes(vec!["flat".to_string()])
+            .build();
+
+        let mount_point = mount_point.to_path_buf();
+        button.connect_clicked(move |button| {
+            let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&mount_point)));
+            let parent = button.root().and_downcast::<gtk::Window>();
+            let mount_point = mount_point.clone();
+            let status = status.clone();
+            launcher.launch(parent.as_ref(), gio::Cancellable::NONE, move |result| {
+                match result {
+                    Ok(()) => {}
+                    // The user closed the "open with" chooser.
+                    Err(e) if e.matches(gtk::DialogError::Dismissed) => {}
+                    Err(e) => {
+                        tracing::error!("Failed to open {}: {e}", mount_point.display());
+                        status.set_error(&format!(
+                            "Failed to open {}: {e}",
+                            mount_point.display()
+                        ));
+                    }
+                }
+            });
+        });
+
+        button
+    }
+
     /// Create a row for a local drive/partition.
     fn create_local_drive_row(
         drive: &system::MountedDrive,
@@ -419,6 +454,10 @@ impl Window {
             });
         }
         row.add_suffix(&permanent_check);
+
+        if let Some(mount_point) = &drive.mount_point {
+            row.add_suffix(&Self::open_button(mount_point, status.clone()));
+        }
 
         // Dock/Undock button.
         if drive.is_mounted {
@@ -587,8 +626,12 @@ impl Window {
         }
         row.add_suffix(&permanent_check);
 
+        if let Some(mount_point) = &share.mount_point {
+            row.add_suffix(&Self::open_button(mount_point, status.clone()));
+        }
+
         // Dock/Undock button.
-        if share.mounted {
+        if share.mount_point.is_some() {
             let undock_btn = gtk::Button::builder()
                 .icon_name("media-eject-symbolic")
                 .tooltip_text("Undock (unmount) share")
@@ -695,6 +738,56 @@ mod tests {
 
             assert!(!check.is_active());
             assert_eq!(*requested.borrow(), [true, true]);
+        });
+    }
+
+    fn offers_open_in_files(widget: &gtk::Widget) -> bool {
+        widget.tooltip_text().as_deref() == Some("Open in Files")
+            || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .any(|child| offers_open_in_files(&child))
+    }
+
+    #[test]
+    fn test_only_mounted_rows_offer_open_in_files() {
+        crate::ui::gtk_test(|| {
+            adw::init().unwrap();
+            let refresher = Refresher::new(REFRESH_DELAY, |_| async {});
+            let status = StatusHandle {
+                icon: gtk::Image::new(),
+                label: gtk::Label::new(None),
+            };
+
+            for mount_point in [None, Some("/"), Some("/mnt/data")] {
+                let mount_point = mount_point.map(std::path::PathBuf::from);
+                let mounted = mount_point.is_some();
+                let drive = system::MountedDrive {
+                    device: "/dev/sda1".to_string(),
+                    name: "data".to_string(),
+                    uuid: None,
+                    mount_point: mount_point.clone(),
+                    fs_type: "ext4".to_string(),
+                    total_size: None,
+                    used_space: None,
+                    is_mounted: mounted,
+                    is_safe_to_unmount: mount_point.as_deref()
+                        == Some(std::path::Path::new("/mnt/data")),
+                    fstab_dirs: Vec::new(),
+                };
+                let share = network::NetworkShare {
+                    display_name: "media".to_string(),
+                    uri: "smb://fileserver/media".to_string(),
+                    protocol: "SMB".to_string(),
+                    mount_point: mount_point.clone(),
+                    persisted: false,
+                };
+                let rows = [
+                    Window::create_local_drive_row(&drive, refresher.clone(), status.clone()),
+                    Window::create_network_share_row(&share, refresher.clone(), status.clone()),
+                ];
+                for row in rows {
+                    assert_eq!(offers_open_in_files(row.upcast_ref()), mounted, "{mount_point:?}");
+                }
+            }
         });
     }
 }

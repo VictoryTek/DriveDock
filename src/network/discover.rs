@@ -6,7 +6,7 @@
 //!
 //! What changed: mounting/unmounting no longer happens here (moved to
 //! `crate::network::mount`, which performs real kernel `cifs`/`nfs` mounts via the
-//! privileged helper). `NetworkShare.mounted` is therefore no longer sourced from
+//! privileged helper). `NetworkShare.mount_point` is therefore no longer sourced from
 //! `gio::VolumeMonitor::mounts()` (that only reflects GVfs/FUSE mounts, which we no
 //! longer create) - instead it is computed by parsing `/proc/mounts` for `cifs`/
 //! `cifs2`/`nfs`/`nfs4` fstype rows matching the share's `//host/share` (SMB) or
@@ -14,6 +14,7 @@
 
 use anyhow::Result;
 use gio::prelude::*;
+use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
 use crate::network::mount::is_persisted;
@@ -30,9 +31,9 @@ pub struct NetworkShare {
     /// Protocol label parsed from the URI scheme (e.g. "SMB", "NFS", "DAV").
     pub protocol: String,
 
-    /// Whether this share currently has a real kernel `cifs`/`nfs` mount (per
-    /// `/proc/mounts`) - not a GVfs/FUSE mount.
-    pub mounted: bool,
+    /// Where this share's real kernel `cifs`/`nfs` mount is (per `/proc/mounts`),
+    /// if it has one - not a GVfs/FUSE mount.
+    pub mount_point: Option<PathBuf>,
 
     /// Whether `/etc/fstab` holds DriveDock's entry for this share ("permanently
     /// docked").
@@ -55,8 +56,8 @@ impl NetworkShare {
 
 /// Discover network shares by enumerating GVfs's virtual `network:///` root, which
 /// is populated by the `gvfsd-network` backend (itself doing the Avahi/SMB-browsing/
-/// WS-Discovery work DriveDock does not reimplement). Each share's `mounted` flag is
-/// then computed against a live `/proc/mounts` snapshot, and its `persisted` flag
+/// WS-Discovery work DriveDock does not reimplement). Each share's `mount_point` is
+/// then found against a live `/proc/mounts` snapshot, and its `persisted` flag
 /// against `/etc/fstab`.
 pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
     let mut shares: Vec<NetworkShare> = match enumerate_network_root().await {
@@ -70,7 +71,7 @@ pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
 
     if let Ok(proc_mounts) = read_proc_mounts() {
         for share in &mut shares {
-            share.mounted = is_network_mount_active(&proc_mounts, &share.uri);
+            share.mount_point = network_mount_point(&proc_mounts, &share.uri);
         }
     } else {
         tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
@@ -114,7 +115,7 @@ async fn enumerate_network_root() -> Result<Vec<NetworkShare>> {
                         display_name: info.display_name().to_string(),
                         protocol: NetworkShare::protocol_from_uri(&uri),
                         uri,
-                        mounted: false,
+                        mount_point: None,
                         persisted: false,
                     });
                 }
@@ -196,13 +197,13 @@ fn percent_decode(segment: &str) -> Option<String> {
     (!decoded.contains('\0')).then_some(decoded)
 }
 
-/// Whether `uri` currently has a real kernel `cifs`/`cifs2`/`nfs`/`nfs4` mount, per
-/// a `/proc/mounts` snapshot.
-pub(crate) fn is_network_mount_active(proc_mounts: &str, uri: &str) -> bool {
-    let Some(source) = mount_source_from_uri(uri) else {
-        return false;
-    };
-    network_mounts(proc_mounts).any(|(mount_source, _)| mount_source == source)
+/// Where `uri` has a real kernel `cifs`/`cifs2`/`nfs`/`nfs4` mount, per a
+/// `/proc/mounts` snapshot.
+fn network_mount_point(proc_mounts: &str, uri: &str) -> Option<PathBuf> {
+    let source = mount_source_from_uri(uri)?;
+    network_mounts(proc_mounts)
+        .find(|(mount_source, _)| *mount_source == source)
+        .map(|(_, dir)| PathBuf::from(dir))
 }
 
 #[cfg(test)]
@@ -262,26 +263,31 @@ mod tests {
     }
 
     #[test]
-    fn test_is_network_mount_active_with_spaces_and_non_ascii() {
+    fn test_network_mount_point_with_spaces_and_non_ascii() {
         let proc_mounts = "//fileserver/My\\040Share /mnt/myshare cifs rw 0 0\n\
              //fileserver/Café /mnt/caf cifs rw 0 0\n";
-        assert!(is_network_mount_active(proc_mounts, "smb://fileserver/My%20Share"));
-        assert!(is_network_mount_active(proc_mounts, "smb://fileserver/Caf%C3%A9"));
+        assert!(network_mount_point(proc_mounts, "smb://fileserver/My%20Share").is_some());
+        assert!(network_mount_point(proc_mounts, "smb://fileserver/Caf%C3%A9").is_some());
     }
 
     #[test]
-    fn test_is_network_mount_active() {
+    fn test_network_mount_point_is_where_the_share_is_mounted() {
+        // Mounted by hand, away from DriveDock's own /mnt/<name>.
+        let proc_mounts = "//fileserver/My\\040Share /srv/team\\040files cifs rw 0 0\n";
+        assert_eq!(
+            network_mount_point(proc_mounts, "smb://fileserver/My%20Share"),
+            Some(PathBuf::from("/srv/team files"))
+        );
+        assert_eq!(network_mount_point(proc_mounts, "smb://fileserver/other"), None);
+    }
+
+    #[test]
+    fn test_network_mount_point() {
         let proc_mounts = "//fileserver/media /mnt/media-fileserver cifs rw,relatime 0 0\n\
              fileserver:/export/media /mnt/nfs-media nfs4 rw,relatime 0 0\n\
              /dev/sda1 / ext4 rw,relatime 0 0\n";
-        assert!(is_network_mount_active(
-            proc_mounts,
-            "smb://fileserver/media"
-        ));
-        assert!(is_network_mount_active(
-            proc_mounts,
-            "nfs://fileserver/export/media"
-        ));
-        assert!(!is_network_mount_active(proc_mounts, "smb://other/share"));
+        assert!(network_mount_point(proc_mounts, "smb://fileserver/media").is_some());
+        assert!(network_mount_point(proc_mounts, "nfs://fileserver/export/media").is_some());
+        assert!(network_mount_point(proc_mounts, "smb://other/share").is_none());
     }
 }
