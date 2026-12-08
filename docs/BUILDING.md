@@ -77,8 +77,8 @@ libadwaita-1-dev libglib2.0-dev` on Debian/Ubuntu).
 ## Code Structure
 
 The project follows a clean modular architecture, narrowed to: list local drives +
-network shares, mount ("dock"), unmount ("undock"), and a per-item "permanently dock"
-toggle.
+network shares, mount ("dock"), unmount ("undock"), a per-item "permanently dock"
+toggle, and opening a mounted one in the file manager.
 
 ```
 src/
