@@ -36,11 +36,17 @@ pub struct MountedDrive {
     /// Whether this drive is safe to unmount (not a system-critical mount point).
     pub is_safe_to_unmount: bool,
 
-    /// Whether UDisks2 reports an fstab entry for this drive ("permanently docked").
-    pub permanent: bool,
+    /// Mount points of the fstab entries UDisks2 reports for this drive. Any entry
+    /// means it is "permanently docked".
+    pub fstab_dirs: Vec<PathBuf>,
 }
 
 impl MountedDrive {
+    /// Whether the "permanently dock" box may be changed.
+    pub fn can_toggle_permanent(&self) -> bool {
+        self.is_safe_to_unmount && !self.fstab_dirs.iter().any(|dir| is_critical_mount(dir))
+    }
+
     /// Format size for display (e.g., "512 GB", "1.5 TB")
     pub fn format_size(bytes: u64) -> String {
         const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
@@ -97,7 +103,7 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
             used_space: None,
             is_mounted: false,
             is_safe_to_unmount: false,
-            permanent: false,
+            fstab_dirs: Vec::new(),
         };
 
         if let Some(mount) = volume.get_mount() {
@@ -124,19 +130,19 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
     Ok(drives)
 }
 
-/// Fill in each drive's `permanent` flag from UDisks2.
+/// Fill in each drive's `fstab_dirs` from UDisks2.
 async fn read_permanent_state(drives: &mut [MountedDrive]) -> Result<()> {
     let udisks = Udisks::new().await?;
     for drive in drives {
-        let permanent = async {
+        let dirs = async {
             let object = udisks
                 .find_block_object(&drive.device, drive.uuid.as_deref())
                 .await?;
-            udisks.has_fstab_entry(&object).await
+            udisks.fstab_dirs(&object).await
         }
         .await;
-        match permanent {
-            Ok(permanent) => drive.permanent = permanent,
+        match dirs {
+            Ok(dirs) => drive.fstab_dirs = dirs,
             Err(e) => tracing::warn!("Failed to read fstab state of {}: {e}", drive.device),
         }
     }
@@ -202,6 +208,26 @@ mod tests {
         assert_eq!(MountedDrive::format_size(1536), "1.5 KB");
         assert_eq!(MountedDrive::format_size(1024 * 1024), "1.0 MB");
         assert_eq!(MountedDrive::format_size(1024 * 1024 * 1024), "1.0 GB");
+    }
+
+    #[test]
+    fn test_can_toggle_permanent_protects_system_fstab_entries() {
+        let mut drive = MountedDrive {
+            device: "/dev/sda1".to_string(),
+            name: "boot".to_string(),
+            uuid: None,
+            mount_point: Some(PathBuf::from("/run/media/user/boot")),
+            fs_type: "vfat".to_string(),
+            total_size: None,
+            used_space: None,
+            is_mounted: true,
+            is_safe_to_unmount: true,
+            fstab_dirs: vec![PathBuf::from("/mnt/data")],
+        };
+        assert!(drive.can_toggle_permanent());
+
+        drive.fstab_dirs.push(PathBuf::from("/boot"));
+        assert!(!drive.can_toggle_permanent());
     }
 
     #[test]

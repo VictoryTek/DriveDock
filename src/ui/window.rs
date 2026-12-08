@@ -312,14 +312,14 @@ impl Window {
 
         // "Permanently dock" toggle - only actionable once mounted (a mount point
         // and filesystem type are required to write the fstab entry), and never for
-        // a system mount, whose fstab entry must not be removed. The state is set
+        // a drive with a system mount, whose fstab entry must not be removed. The state is set
         // before the handler is connected, so showing it runs nothing.
         let permanent_check = gtk::CheckButton::builder()
             .tooltip_text("Permanently dock (mount automatically at boot)")
             .valign(gtk::Align::Center)
-            .active(drive.permanent)
+            .active(!drive.fstab_dirs.is_empty())
             .build();
-        permanent_check.set_sensitive(drive.is_safe_to_unmount);
+        permanent_check.set_sensitive(drive.can_toggle_permanent());
 
         {
             let device = drive.device.clone();

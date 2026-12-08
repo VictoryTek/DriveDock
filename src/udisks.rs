@@ -13,6 +13,7 @@
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use udisks2::zbus::zvariant::Value;
 use udisks2::{Client, Object};
 
@@ -165,9 +166,8 @@ impl Udisks {
             .map_err(|e| anyhow!("Failed to remove fstab entry: {e}"))
     }
 
-    /// Whether this block device has an `fstab` configuration item, i.e. is
-    /// "permanently docked".
-    pub async fn has_fstab_entry(&self, object: &Object) -> Result<bool> {
+    /// The mount point of each of this block device's `fstab` configuration items.
+    pub async fn fstab_dirs(&self, object: &Object) -> Result<Vec<PathBuf>> {
         let block = object
             .block()
             .await
@@ -176,7 +176,17 @@ impl Udisks {
             .configuration()
             .await
             .map_err(|e| anyhow!("Failed to read configuration: {e}"))?;
-        Ok(configuration.iter().any(|(ty, _)| ty == "fstab"))
+        Ok(configuration
+            .into_iter()
+            .filter(|(ty, _)| ty == "fstab")
+            .map(|(_, mut details)| {
+                let dir = details
+                    .remove("dir")
+                    .and_then(|value| Vec::<u8>::try_from(value).ok())
+                    .unwrap_or_default();
+                PathBuf::from(bytes_to_str(&dir))
+            })
+            .collect())
     }
 
     /// Best-effort lookup of the filesystem UUID for a block device, used to build the
