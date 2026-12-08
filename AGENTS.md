@@ -33,7 +33,7 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
 
 ### Project-specific rules
 
-- Scope is narrow: list local drives and network shares, dock (mount), undock (unmount), "permanently dock". Nothing else.
+- Scope is narrow: list local drives and network shares, dock (mount), undock (unmount), "permanently dock", open a mounted one in the file manager. Nothing else.
 - Discover network shares through GVfs/GIO (`network:///`); do not reimplement Avahi/smbclient/showmount scanning.
 - Local drives go through UDisks2 D-Bus, not raw file edits: `Filesystem.Mount`/`Unmount`, and `Block.AddConfigurationItem`/`RemoveConfigurationItem` to persist.
 - Network shares are real kernel `cifs`/`nfs` mounts at `/mnt/<share-name>`, done by the helper. Do not add privileged paths that bypass Polkit.
