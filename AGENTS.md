@@ -22,7 +22,7 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
   - `src/network/` — share discovery (GVfs) and mount requests to the helper
   - `src/dock/` — "permanently dock" persistence, NixOS guidance
   - `src/bin/drivedock-mount-helper.rs` — privileged helper, run as root through `pkexec`
-  - `nix/`, `data/polkit/` — packaging, NixOS module, Polkit action
+  - `nix/`, `data/` — packaging, NixOS module, Polkit action, desktop entry, icon
 - Architecture: one Cargo package split by domain, two binaries (the GUI and the privileged mount helper), glib `MainContext` for async.
 - Constraints:
   - CI: `.github/workflows/ci.yml` runs preflight inside `nix develop` on pull requests and pushes to `main`

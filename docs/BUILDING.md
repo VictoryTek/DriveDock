@@ -130,7 +130,7 @@ not exercised by `cargo test`.
 
 "Dock"/"Undock"/"Permanently dock" on a network share now perform a real kernel
 `cifs`/`nfs` mount at `/mnt/<share-name>`, via `drivedock-mount-helper` invoked
-through `pkexec` (Polkit-gated by the `org.example.DriveDock.mount-network-share`
+through `pkexec` (Polkit-gated by the `io.github.victorytek.DriveDock.mount-network-share`
 action). This will prompt for authentication (via your desktop's Polkit agent) the
 first time a mount/persist/unmount/unpersist action runs. Credentials for shares
 that need them are written by the helper (as root) to

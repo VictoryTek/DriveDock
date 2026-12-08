@@ -8,7 +8,7 @@ mod ui;
 use gtk::prelude::*;
 use libadwaita as adw;
 
-const APP_ID: &str = "org.example.DriveDock";
+const APP_ID: &str = "io.github.victorytek.DriveDock";
 
 fn main() -> glib::ExitCode {
     // Initialize tracing for logging
@@ -21,6 +21,10 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .build();
+
+    // X11 window icon; Wayland shells take it from the desktop file instead.
+    // Must wait for `startup`, which is when GTK is initialised.
+    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
 
     // Connect to the activate signal which is emitted when the application is launched
     app.connect_activate(build_ui);
@@ -39,4 +43,28 @@ fn build_ui(app: &adw::Application) {
     window.present();
 
     tracing::info!("DriveDock window presented");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APP_ID;
+
+    #[test]
+    fn desktop_entry_matches_app_id() {
+        // The file name must be the application ID for the shell to match windows to it.
+        let entry = include_str!("../data/io.github.victorytek.DriveDock.desktop");
+        assert_eq!(APP_ID, "io.github.victorytek.DriveDock");
+        assert!(gio::Application::id_is_valid(APP_ID));
+        let icon = format!("Icon={APP_ID}");
+        for line in ["Type=Application", "Exec=drivedock", &icon] {
+            assert!(entry.lines().any(|l| l == line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn polkit_action_is_in_the_app_id_namespace() {
+        let policy = include_str!("../data/polkit/io.github.victorytek.DriveDock.policy.in");
+        let action = format!(r#"<action id="{APP_ID}.mount-network-share">"#);
+        assert!(policy.contains(&action), "missing {action}");
+    }
 }

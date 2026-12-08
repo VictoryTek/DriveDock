@@ -22,7 +22,7 @@ in
 
     # Network share mounting now goes through drivedock-mount-helper (a privileged
     # helper invoked via `pkexec`, gated by the Polkit action installed at
-    # $out/share/polkit-1/actions/org.example.DriveDock.mount-helper.policy - see
+    # $out/share/polkit-1/actions/io.github.victorytek.DriveDock.policy - see
     # nix/package.nix) rather than GVfs. That helper execs mount.cifs/mount.nfs and
     # relies on the kernel's cifs/nfs filesystem support, which NixOS does not
     # enable by default in minimal configs - see nixpkgs'
