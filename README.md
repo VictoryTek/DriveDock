@@ -7,6 +7,9 @@ A modern Linux drive and network share manager with a simple, GNOME-friendly int
 - List local drives and network shares (SMB/NFS/etc.), discovered via GNOME's own
   GVfs/GIO stack - no reimplemented Avahi/smbclient scanning
 - Dock (mount) and undock (unmount) drives and shares
+- Connect to an SMB or NFS share by typing its address (such as
+  `smb://nas.local/media`) when discovery does not find it; it stays listed until
+  DriveDock closes
 - Open a mounted drive or share in your file manager
 - "Permanently dock" toggle to persist a mount across reboots, for both local
   drives and network shares, as a real `/etc/fstab` entry:
