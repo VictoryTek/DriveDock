@@ -66,6 +66,15 @@ fn fs_type_for_protocol(protocol: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `fstab` holds the helper's tagged entry for the share called `share_name`.
+pub(crate) fn is_persisted(fstab: &str, share_name: &str) -> bool {
+    let tag = format!("# drivedock:{}", slugify(share_name));
+    fstab
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.starts_with('#') && line.ends_with(&tag))
+}
+
 fn mount_point_for(share: &NetworkShare) -> String {
     format!("/mnt/{}", slugify(&share.display_name))
 }
@@ -402,12 +411,27 @@ mod tests {
     }
 
     #[test]
+    fn test_is_persisted_matches_only_the_share_own_tagged_line() {
+        let fstab = "UUID=1234 / ext4 defaults 0 1\n\
+             //fileserver/media2 /mnt/media2 cifs _netdev 0 0  # drivedock:media2\n\
+             #//fileserver/old /mnt/old cifs _netdev 0 0  # drivedock:old\n\
+             //fileserver/tv /mnt/tvshows cifs _netdev 0 0  # drivedock:tvshows  \n";
+
+        assert!(is_persisted(fstab, "TV Shows"));
+        assert!(is_persisted(fstab, "media2"));
+        assert!(!is_persisted(fstab, "media"), "prefix of another slug");
+        assert!(!is_persisted(fstab, "old"), "commented-out entry");
+        assert!(!is_persisted(fstab, "music"));
+    }
+
+    #[test]
     fn test_mount_point_for() {
         let share = NetworkShare {
             display_name: "Media Fileserver".to_string(),
             uri: "smb://fileserver/media".to_string(),
             protocol: "SMB".to_string(),
             mounted: false,
+            persisted: false,
         };
         assert_eq!(mount_point_for(&share), "/mnt/mediafileserver");
     }

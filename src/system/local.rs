@@ -2,6 +2,8 @@ use anyhow::Result;
 use gio::prelude::*;
 use std::path::PathBuf;
 
+use crate::udisks::Udisks;
+
 /// Represents a local drive/partition, projected from `gio::Volume`/`gio::Mount`.
 #[derive(Debug, Clone)]
 pub struct MountedDrive {
@@ -33,9 +35,19 @@ pub struct MountedDrive {
 
     /// Whether this drive is safe to unmount (not a system-critical mount point).
     pub is_safe_to_unmount: bool,
+
+    /// Mount points of the fstab entries UDisks2 reports for this drive. Any entry
+    /// means it is "permanently docked".
+    pub fstab_dirs: Vec<PathBuf>,
 }
 
 impl MountedDrive {
+    /// Whether the "permanently dock" box may be changed: only while mounted
+    /// (`is_safe_to_unmount` is false otherwise), and never for a system mount.
+    pub fn can_toggle_permanent(&self) -> bool {
+        self.is_safe_to_unmount && !self.fstab_dirs.iter().any(|dir| is_critical_mount(dir))
+    }
+
     /// Format size for display (e.g., "512 GB", "1.5 TB")
     pub fn format_size(bytes: u64) -> String {
         const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
@@ -92,6 +104,7 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
             used_space: None,
             is_mounted: false,
             is_safe_to_unmount: false,
+            fstab_dirs: Vec::new(),
         };
 
         if let Some(mount) = volume.get_mount() {
@@ -110,8 +123,31 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
         drives.push(drive);
     }
 
+    if let Err(e) = read_permanent_state(&mut drives).await {
+        tracing::warn!("Failed to read permanently-docked state: {e}");
+    }
+
     tracing::info!("Found {} local drives", drives.len());
     Ok(drives)
+}
+
+/// Fill in each drive's `fstab_dirs` from UDisks2.
+async fn read_permanent_state(drives: &mut [MountedDrive]) -> Result<()> {
+    let udisks = Udisks::new().await?;
+    for drive in drives {
+        let dirs = async {
+            let object = udisks
+                .find_block_object(&drive.device, drive.uuid.as_deref())
+                .await?;
+            udisks.fstab_dirs(&object).await
+        }
+        .await;
+        match dirs {
+            Ok(dirs) => drive.fstab_dirs = dirs,
+            Err(e) => tracing::warn!("Failed to read fstab state of {}: {e}", drive.device),
+        }
+    }
+    Ok(())
 }
 
 /// Query the filesystem type for a mounted root, via GIO's `filesystem::type` attribute.
@@ -154,12 +190,14 @@ async fn query_fs_stats(root: &gio::File) -> (Option<u64>, Option<u64>) {
 
 /// Check if a mount point is a critical system mount that must never be unmounted.
 ///
-/// Preserved unchanged in behavior from the pre-pivot implementation - used both
-/// here (to gate the "Dock/Undock" UI affordance) and in `crate::system::unmount`.
+/// Used both here (to gate the "Dock/Undock" and "permanently dock" UI affordances)
+/// and in `crate::system::unmount`.
 pub fn is_critical_mount(mount_point: &std::path::Path) -> bool {
     let critical_paths = ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"];
-    let mount_str = mount_point.to_string_lossy();
-    critical_paths.iter().any(|&critical| mount_str == critical)
+    // `Path` equality ignores a trailing slash, unlike comparing strings.
+    critical_paths
+        .iter()
+        .any(|critical| mount_point == std::path::Path::new(critical))
 }
 
 #[cfg(test)]
@@ -173,6 +211,29 @@ mod tests {
         assert_eq!(MountedDrive::format_size(1536), "1.5 KB");
         assert_eq!(MountedDrive::format_size(1024 * 1024), "1.0 MB");
         assert_eq!(MountedDrive::format_size(1024 * 1024 * 1024), "1.0 GB");
+    }
+
+    #[test]
+    fn test_can_toggle_permanent_protects_system_fstab_entries() {
+        let mut drive = MountedDrive {
+            device: "/dev/sda1".to_string(),
+            name: "boot".to_string(),
+            uuid: None,
+            mount_point: Some(PathBuf::from("/run/media/user/boot")),
+            fs_type: "vfat".to_string(),
+            total_size: None,
+            used_space: None,
+            is_mounted: true,
+            is_safe_to_unmount: true,
+            fstab_dirs: vec![PathBuf::from("/mnt/data")],
+        };
+        assert!(drive.can_toggle_permanent());
+
+        // fstab may spell the target with a trailing slash.
+        for system_dir in ["/boot", "/boot/"] {
+            drive.fstab_dirs = vec![PathBuf::from(system_dir)];
+            assert!(!drive.can_toggle_permanent(), "{system_dir}");
+        }
     }
 
     #[test]
