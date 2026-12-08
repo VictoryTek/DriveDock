@@ -37,9 +37,6 @@ futures = "0.3"
 # System calls for filesystem operations
 libc = "0.2"
 
-# Async runtime - using glib's MainContext for GTK integration
-tokio = { version = "1", features = ["rt", "macros", "process", "fs"], optional = true }
-
 # Error handling
 anyhow = "1.0"
 thiserror = "1.0"
@@ -51,13 +48,6 @@ tracing-subscriber = "0.3"
 # Serialization for configuration
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-[features]
-# Default features for standard build
-default = []
-
-# Enable tokio runtime alongside glib (for future advanced async needs)
-tokio-runtime = ["tokio"]
 
 [profile.release]
 opt-level = 3

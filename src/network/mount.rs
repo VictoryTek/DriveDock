@@ -10,9 +10,8 @@
 use anyhow::{anyhow, Context, Result};
 use libadwaita as adw;
 use serde::Serialize;
-use std::io::Write;
+use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use crate::dock::{self, DockResult, Os};
 use crate::network::discover::{mount_source_from_uri, NetworkShare};
@@ -113,37 +112,43 @@ fn helper_path() -> Result<PathBuf> {
     ))
 }
 
+/// Run `argv`, feed it `stdin`, and wait for it to exit. Returns the exit code
+/// (`None` if killed by a signal) and stderr.
+async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<u8>)> {
+    let child = gio::Subprocess::newv(
+        argv,
+        gio::SubprocessFlags::STDIN_PIPE
+            | gio::SubprocessFlags::STDOUT_PIPE
+            | gio::SubprocessFlags::STDERR_PIPE,
+    )?;
+
+    let (_stdout, stderr) = child
+        .communicate_future(Some(&glib::Bytes::from_owned(stdin)))
+        .await?;
+
+    let code = child.has_exited().then(|| child.exit_status());
+    Ok((code, stderr.map(|b| b.to_vec()).unwrap_or_default()))
+}
+
 /// Spawn `pkexec <helper> <subcommand>`, write `request` as JSON to its stdin, and
 /// wait for it to exit. Maps a non-zero exit or spawn failure to a clear error.
-fn run_helper(subcommand: &str, request: &MountRequest) -> Result<()> {
+async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> {
     let helper = helper_path()?;
     let payload = serde_json::to_vec(request).context("failed to serialize mount request")?;
 
-    let mut child = Command::new("pkexec")
-        .arg(&helper)
-        .arg(subcommand)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn pkexec {}", helper.display()))?;
+    let argv = [
+        OsStr::new("pkexec"),
+        helper.as_os_str(),
+        OsStr::new(subcommand),
+    ];
+    let (code, stderr) = run_piped(&argv, payload)
+        .await
+        .with_context(|| format!("failed to run pkexec {}", helper.display()))?;
 
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("failed to open helper stdin"))?
-        .write_all(&payload)
-        .context("failed to write request to helper stdin")?;
-
-    let output = child
-        .wait_with_output()
-        .context("failed to wait for helper to exit")?;
-
-    if !output.status.success() {
+    if code != Some(0) {
         return Err(anyhow!(
-            "drivedock-mount-helper {subcommand} failed (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            "drivedock-mount-helper {subcommand} failed (exit {code:?}): {}",
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
 
@@ -177,7 +182,7 @@ pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Re
         domain: creds.as_ref().map(|c| c.domain.as_str()),
     };
 
-    run_helper("mount", &request)?;
+    run_helper("mount", &request).await?;
     tracing::info!("Successfully mounted {} at {mount_point}", share.uri);
     Ok(())
 }
@@ -202,7 +207,7 @@ pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
         domain: None,
     };
 
-    run_helper("unmount", &request)?;
+    run_helper("unmount", &request).await?;
     tracing::info!("Successfully unmounted {}", share.uri);
     Ok(())
 }
@@ -241,7 +246,7 @@ pub async fn set_persistent(
         domain: creds.as_ref().map(|c| c.domain.as_str()),
     };
 
-    run_helper(if enable { "persist" } else { "unpersist" }, &request)?;
+    run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
     let slug = slugify(&share.display_name);
     let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
@@ -338,6 +343,50 @@ pub async fn collect_credentials(parent: Option<&gtk::Window>) -> Option<Credent
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    fn sh(script: &str) -> [&OsStr; 3] {
+        [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)]
+    }
+
+    #[test]
+    fn test_run_piped_keeps_main_loop_running() {
+        let context = glib::MainContext::new();
+        let ticked = Rc::new(Cell::new(false));
+        let ticked_in_loop = ticked.clone();
+
+        let ticked_before_exit = context.block_on(async {
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(20)).await;
+                ticked_in_loop.set(true);
+            });
+            run_piped(&sh("sleep 0.5"), Vec::new()).await.unwrap();
+            ticked.get()
+        });
+
+        assert!(ticked_before_exit, "main loop was blocked by the child");
+    }
+
+    #[test]
+    fn test_run_piped_feeds_stdin_and_reports_failure() {
+        let (code, stderr) = glib::MainContext::new()
+            .block_on(run_piped(&sh("cat >&2; exit 3"), b"request".to_vec()))
+            .unwrap();
+
+        assert_eq!(code, Some(3));
+        assert_eq!(stderr, b"request");
+    }
+
+    #[test]
+    fn test_run_piped_reports_no_exit_code_when_signalled() {
+        let (code, _) = glib::MainContext::new()
+            .block_on(run_piped(&sh("kill -KILL $$"), Vec::new()))
+            .unwrap();
+
+        assert_eq!(code, None);
+    }
 
     #[test]
     fn test_slugify() {
