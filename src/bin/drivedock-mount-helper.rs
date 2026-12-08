@@ -52,6 +52,11 @@ const BIN_CANDIDATE_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/sbin",
 
 const ALLOWED_FS_TYPES: &[&str] = &["cifs", "nfs", "nfs4"];
 
+/// Added to every mount and fstab entry: the server is untrusted, and its setuid
+/// binaries or device nodes could give a local user root. Not `noexec`, so that
+/// programs on a share still run, as the user who starts them.
+const FORCED_OPTIONS: &[&str] = &["nosuid", "nodev"];
+
 const CREDENTIALS_DIR: &str = "/etc/drivedock/credentials";
 const FSTAB_PATH: &str = "/etc/fstab";
 /// Locked while rewriting fstab. fstab itself cannot be the lock, because each
@@ -138,13 +143,7 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut options = request.options.clone();
-    if let Some(cred_path) = &cred_path {
-        if !options.is_empty() {
-            options.push(',');
-        }
-        options.push_str(&format!("credentials={}", cred_path.display()));
-    }
+    let options = mount_options(&request.options, cred_path.as_deref());
 
     let binary = match request.fs_type.as_str() {
         "cifs" => resolve_binary("mount.cifs")?,
@@ -153,10 +152,10 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     };
 
     let mut cmd = Command::new(binary);
-    cmd.arg(&request.source).arg(&request.mount_point);
-    if !options.is_empty() {
-        cmd.arg("-o").arg(&options);
-    }
+    cmd.arg(&request.source)
+        .arg(&request.mount_point)
+        .arg("-o")
+        .arg(&options);
 
     let output = cmd
         .output()
@@ -527,6 +526,20 @@ fn persist_credentials_action(request: &Request, existing_file: bool) -> Credent
     }
 }
 
+/// The options of a mount or fstab entry. `FORCED_OPTIONS` follow the caller's,
+/// because `mount.cifs`/`mount.nfs` let a later option override an earlier one.
+fn mount_options(options: &str, cred_path: Option<&Path>) -> String {
+    let mut opts: Vec<String> = Vec::new();
+    if !options.is_empty() {
+        opts.push(options.to_string());
+    }
+    if let Some(cred_path) = cred_path {
+        opts.push(format!("credentials={}", cred_path.display()));
+    }
+    opts.extend(FORCED_OPTIONS.iter().map(|o| o.to_string()));
+    opts.join(",")
+}
+
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
 /// `_netdev` is always included, and is mandatory (without it, systemd's fstab
@@ -539,28 +552,15 @@ fn build_fstab_line(
     cred_path: Option<&str>,
     slug: &str,
 ) -> String {
-    let mut opts: Vec<String> = options
-        .split(',')
-        .map(|o| o.trim())
-        .filter(|o| !o.is_empty())
-        .map(|o| o.to_string())
-        .collect();
-    if let Some(cred_path) = cred_path {
-        opts.push(format!("credentials={cred_path}"));
+    let mut opts = mount_options(options, cred_path.map(Path::new));
+    if !opts.split(',').any(|o| o == "_netdev") {
+        opts.push_str(",_netdev");
     }
-    if !opts.iter().any(|o| o == "_netdev") {
-        opts.push("_netdev".to_string());
-    }
-    let opts_str = if opts.is_empty() {
-        "defaults".to_string()
-    } else {
-        opts.join(",")
-    };
 
     // fstab splits fields on spaces and decodes `\040` back into one.
     let source = source.replace(' ', "\\040");
 
-    format!("{source} {mount_point} {fs_type} {opts_str} 0 0  # drivedock:{slug}")
+    format!("{source} {mount_point} {fs_type} {opts} 0 0  # drivedock:{slug}")
 }
 
 /// Remove any pre-existing line tagged `# drivedock:<slug>` from `fstab_contents`,
@@ -652,7 +652,7 @@ mod tests {
         let line = build_fstab_line("//fileserver/My Share", "/mnt/myshare", "cifs", "", None, "myshare");
         assert_eq!(
             line,
-            "//fileserver/My\\040Share /mnt/myshare cifs _netdev 0 0  # drivedock:myshare"
+            "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev 0 0  # drivedock:myshare"
         );
     }
 
@@ -686,6 +686,15 @@ mod tests {
         assert!(line.contains("_netdev"));
         assert!(line.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
         assert!(line.ends_with("# drivedock:media-fileserver"));
+    }
+
+    #[test]
+    fn test_build_fstab_line_always_adds_nosuid_nodev() {
+        let line = build_fstab_line("host:/export", "/mnt/nfs-share", "nfs", "ro", None, "nfs-share");
+        assert_eq!(
+            line,
+            "host:/export /mnt/nfs-share nfs ro,nosuid,nodev,_netdev 0 0  # drivedock:nfs-share"
+        );
     }
 
     #[test]
@@ -850,6 +859,7 @@ mod tests {
             "user",
             "exec",
             "suid",
+            "dev",
             "uid=",
             "uid=root",
             "vers=3.0 0 0",
@@ -939,6 +949,21 @@ mod tests {
 
         request.password = Some("secret".to_string());
         assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Write);
+    }
+
+    #[test]
+    fn test_mount_options_always_end_in_nosuid_nodev() {
+        let cred = Path::new("/etc/drivedock/credentials/media.cred");
+        assert_eq!(mount_options("", None), "nosuid,nodev");
+        assert_eq!(mount_options("ro,vers=3.0", None), "ro,vers=3.0,nosuid,nodev");
+        assert_eq!(
+            mount_options("", Some(cred)),
+            "credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev"
+        );
+        assert_eq!(
+            mount_options("ro", Some(cred)),
+            "ro,credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev"
+        );
     }
 
     #[test]
