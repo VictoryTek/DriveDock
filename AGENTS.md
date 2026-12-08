@@ -18,6 +18,7 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
 - Key directories:
   - `src/ui/` — GTK4/libadwaita window
   - `src/system/`, `src/udisks.rs` — local drives, through UDisks2
+  - `src/mount_table.rs` — `/proc/mounts` reader, compiled into both binaries (the helper includes it by path), so `std` only
   - `src/network/` — share discovery (GVfs) and mount requests to the helper
   - `src/dock/` — "permanently dock" persistence, NixOS guidance
   - `src/bin/drivedock-mount-helper.rs` — privileged helper, run as root through `pkexec`
