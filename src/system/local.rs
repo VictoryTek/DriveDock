@@ -193,7 +193,16 @@ async fn query_fs_stats(root: &gio::File) -> (Option<u64>, Option<u64>) {
 /// Used both here (to gate the "Dock/Undock" and "permanently dock" UI affordances)
 /// and in `crate::system::unmount`.
 pub fn is_critical_mount(mount_point: &std::path::Path) -> bool {
-    let critical_paths = ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"];
+    let critical_paths = [
+        "/",
+        "/boot",
+        "/boot/efi",
+        "/usr",
+        "/var",
+        "/home",
+        "/nix",
+        "/nix/store",
+    ];
     // `Path` equality ignores a trailing slash, unlike comparing strings.
     critical_paths
         .iter()
@@ -241,6 +250,8 @@ mod tests {
         assert!(is_critical_mount(std::path::Path::new("/")));
         assert!(is_critical_mount(std::path::Path::new("/boot")));
         assert!(is_critical_mount(std::path::Path::new("/usr")));
+        assert!(is_critical_mount(std::path::Path::new("/nix")));
+        assert!(is_critical_mount(std::path::Path::new("/nix/store")));
         assert!(!is_critical_mount(std::path::Path::new("/mnt/data")));
         assert!(!is_critical_mount(std::path::Path::new(
             "/run/media/user/disk"
