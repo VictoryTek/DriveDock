@@ -11,6 +11,7 @@ use crate::dock;
 use crate::network;
 use crate::system;
 use crate::udisks::Udisks;
+use crate::ui::connect::address_dialog;
 use crate::ui::refresh::{Busy, DriveRows, Refresher};
 
 /// How long volume and mount changes must stop arriving before the list refreshes.
@@ -107,6 +108,11 @@ impl Window {
             .tooltip_text("Refresh drives and shares")
             .build();
         header_bar.pack_end(&refresh_btn);
+        let connect_btn = gtk::Button::builder()
+            .icon_name("network-server-symbolic")
+            .tooltip_text("Connect to a share by address")
+            .build();
+        header_bar.pack_start(&connect_btn);
         toolbar_view.add_top_bar(&header_bar);
 
         let main_box = gtk::Box::builder()
@@ -152,13 +158,20 @@ impl Window {
             })
         };
         let button = refresh_btn.clone();
+        // Shares connected to by address, listed until the window closes.
+        let typed: Rc<RefCell<Vec<network::NetworkShare>>> = Default::default();
+        let network_status = status.clone();
+        let network_typed = typed.clone();
         let network = Refresher::new(REFRESH_DELAY, move |refresher| {
             let rows = rows.clone();
-            let status = status.clone();
+            let status = network_status.clone();
+            let typed = network_typed.clone();
             let button = button.clone();
             async move {
                 button.set_sensitive(false);
-                Self::refresh_network(&rows, &status, &refresher).await;
+                // Cloned: a share can be typed while the scan runs.
+                let typed = typed.borrow().clone();
+                Self::refresh_network(&rows, &typed, &status, &refresher).await;
                 button.set_sensitive(true);
             }
         });
@@ -173,6 +186,26 @@ impl Window {
             for handler in handlers.take() {
                 monitor.disconnect(handler);
             }
+        });
+
+        let share_refresher = network.clone();
+        connect_btn.connect_clicked(move |button| {
+            let typed = typed.clone();
+            let refresher = share_refresher.clone();
+            let status = status.clone();
+            let parent = button.root().and_downcast::<gtk::Window>();
+            let dock_parent = parent.clone();
+            let (dialog, _) = address_dialog(move |share| {
+                typed.borrow_mut().push(share.clone());
+                if refresher.is_busy(&share.uri) {
+                    return;
+                }
+                let busy = refresher.busy(&share.uri);
+                // Lists the new row; the scan after docking updates it.
+                refresher.now();
+                Self::dock_share(share, dock_parent.clone(), status.clone(), busy);
+            });
+            dialog.present(parent.as_ref());
         });
 
         refresh_btn.connect_clicked(move |_| {
@@ -274,9 +307,14 @@ impl Window {
     }
 
     /// Repopulate the network share rows. Call it through its `Refresher`.
-    async fn refresh_network(rows: &DriveRows, status: &StatusHandle, refresher: &Refresher) {
+    async fn refresh_network(
+        rows: &DriveRows,
+        typed: &[network::NetworkShare],
+        status: &StatusHandle,
+        refresher: &Refresher,
+    ) {
         let mut network: Vec<gtk::Widget> = Vec::new();
-        match network::scan_network_shares().await {
+        match network::scan_network_shares(typed).await {
             Ok(shares) => {
                 for share in shares {
                     let row = Self::create_network_share_row(&share, refresher.clone(), status.clone());
@@ -686,30 +724,41 @@ impl Window {
                     .cloned();
 
                 let busy = claim_row(btn, &refresher, &share.uri);
-                glib::spawn_future_local(async move {
-                    let _busy = busy;
-                    let creds = if share.protocol == "SMB" {
-                        network::collect_credentials(parent_window.as_ref()).await
-                    } else {
-                        None
-                    };
-
-                    match network::mount_share(&share, creds).await {
-                        Ok(()) => {
-                            status.set_ok(&format!("Docked {}", share.uri));
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to dock {}: {e}", share.uri);
-                            status.set_error(&format!("Failed to dock share: {e}"));
-                        }
-                    }
-                });
+                Self::dock_share(share, parent_window, status, busy);
             });
 
             row.add_suffix(&dock_btn);
         }
 
         row
+    }
+
+    /// Mount `share`, asking for credentials first if it is SMB. `busy` is held until
+    /// that ends.
+    fn dock_share(
+        share: network::NetworkShare,
+        parent: Option<gtk::Window>,
+        status: StatusHandle,
+        busy: Busy,
+    ) {
+        glib::spawn_future_local(async move {
+            let _busy = busy;
+            let creds = if share.protocol == "SMB" {
+                network::collect_credentials(parent.as_ref()).await
+            } else {
+                None
+            };
+
+            match network::mount_share(&share, creds).await {
+                Ok(()) => {
+                    status.set_ok(&format!("Docked {}", share.uri));
+                }
+                Err(e) => {
+                    tracing::error!("Failed to dock {}: {e}", share.uri);
+                    status.set_error(&format!("Failed to dock share: {e}"));
+                }
+            }
+        });
     }
 
     /// Present the window to the user

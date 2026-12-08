@@ -17,9 +17,9 @@ use gio::prelude::*;
 use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
-use crate::network::mount::is_persisted;
+use crate::network::mount::{is_persisted, slugify};
 
-/// A network share, discovered via GVfs (`network:///`).
+/// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
 pub struct NetworkShare {
     /// Human-readable name (e.g. "media on fileserver").
@@ -56,10 +56,10 @@ impl NetworkShare {
 
 /// Discover network shares by enumerating GVfs's virtual `network:///` root, which
 /// is populated by the `gvfsd-network` backend (itself doing the Avahi/SMB-browsing/
-/// WS-Discovery work DriveDock does not reimplement). Each share's `mount_point` is
-/// then found against a live `/proc/mounts` snapshot, and its `persisted` flag
-/// against `/etc/fstab`.
-pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
+/// WS-Discovery work DriveDock does not reimplement), and add the `typed` shares it did
+/// not find. Each share's `mount_point` is then found against a live `/proc/mounts`
+/// snapshot, and its `persisted` flag against `/etc/fstab`.
+pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkShare>> {
     let mut shares: Vec<NetworkShare> = match enumerate_network_root().await {
         Ok(discovered) => discovered,
         Err(e) => {
@@ -68,6 +68,7 @@ pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
             Vec::new()
         }
     };
+    add_typed_shares(&mut shares, typed);
 
     if let Ok(proc_mounts) = read_proc_mounts() {
         for share in &mut shares {
@@ -88,6 +89,16 @@ pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
 
     tracing::info!("Found {} network shares", shares.len());
     Ok(shares)
+}
+
+/// Append the typed shares that are not listed already.
+fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
+    for share in typed {
+        let source = mount_source_from_uri(&share.uri);
+        if !shares.iter().any(|s| mount_source_from_uri(&s.uri) == source) {
+            shares.push(share.clone());
+        }
+    }
 }
 
 /// Enumerate the top-level of GVfs's virtual `network:///` root (discovered servers),
@@ -165,7 +176,53 @@ pub(crate) fn is_network_uri(uri: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Convert a GVfs share URI (e.g. `smb://host/share`, `nfs://host/export/path`) into
+/// The share at an address the user typed, such as `smb://nas.local/media`, named after
+/// the last part of its path, as discovery names shares. The error is shown to the user.
+pub fn share_from_address(address: &str) -> Result<NetworkShare, &'static str> {
+    const EXPECTED: &str = "Enter an address such as smb://server/share or nfs://server/export";
+    let (scheme, rest) = address.trim().split_once("://").ok_or(EXPECTED)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !["smb", "cifs", "nfs"].contains(&scheme.as_str()) {
+        return Err("Only smb:// and nfs:// shares can be docked");
+    }
+    let mut parts = rest.split('/');
+    let host = parts.next().unwrap_or_default();
+    let path: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    let Some(last) = path.last() else {
+        return Err(EXPECTED);
+    };
+    if host.contains('@') {
+        return Err("Leave the user name and password out; they are asked for next");
+    }
+    // The colons of a bracketed IPv6 address are not a port.
+    let has_port = match host.strip_prefix('[') {
+        Some(address) => !address.ends_with(']'),
+        None => host.contains(':'),
+    };
+    if has_port {
+        return Err("A port number is not supported");
+    }
+
+    let uri = format!("{scheme}://{host}/{}", path.join("/"));
+    if mount_source_from_uri(&uri).is_none() {
+        return Err(EXPECTED);
+    }
+    let mut display_name = percent_decode(last).ok_or(EXPECTED)?;
+    // The mount point is named from the ASCII letters and digits alone.
+    if slugify(&display_name).is_empty() {
+        display_name = format!("{display_name} on {host}");
+    }
+
+    Ok(NetworkShare {
+        display_name,
+        protocol: NetworkShare::protocol_from_uri(&uri),
+        uri,
+        mount_point: None,
+        persisted: false,
+    })
+}
+
+/// Convert a share URI (e.g. `smb://host/share`, `nfs://host/export/path`) into
 /// the `mount.cifs`/`mount.nfs` "source" string kernel mounts use in `/proc/mounts`
 /// (`//host/share` for CIFS, `host:/export/path` for NFS), percent-decoded. Returns
 /// `None` for unsupported/unrecognized schemes (e.g. `dav://`, `ftp://` - those never
@@ -215,6 +272,65 @@ mod tests {
         assert_eq!(NetworkShare::protocol_from_uri("smb://host/share"), "SMB");
         assert_eq!(NetworkShare::protocol_from_uri("nfs://host/export"), "NFS");
         assert_eq!(NetworkShare::protocol_from_uri("dav://host/share"), "WebDAV");
+    }
+
+    #[test]
+    fn test_share_from_address_names_the_share_after_its_path() {
+        // (typed, URI, name, protocol)
+        let cases = [
+            ("smb://nas.local/media", "smb://nas.local/media", "media", "SMB"),
+            ("  SMB://nas.local/media/  ", "smb://nas.local/media", "media", "SMB"),
+            ("cifs://nas//media", "cifs://nas/media", "media", "SMB"),
+            ("nfs://nas/export/films", "nfs://nas/export/films", "films", "NFS"),
+            ("smb://nas/My%20Share", "smb://nas/My%20Share", "My Share", "SMB"),
+            ("smb://nas/My Share", "smb://nas/My Share", "My Share", "SMB"),
+            ("nfs://[fe80::1]/srv", "nfs://[fe80::1]/srv", "srv", "NFS"),
+            // No ASCII letter or digit to name a mount point after.
+            ("smb://nas/Фото", "smb://nas/Фото", "Фото on nas", "SMB"),
+        ];
+        for (typed, uri, name, protocol) in cases {
+            let share = share_from_address(typed).unwrap();
+            assert_eq!(
+                (share.uri.as_str(), share.display_name.as_str(), share.protocol.as_str()),
+                (uri, name, protocol),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_share_from_address_rejects_what_cannot_be_docked() {
+        for typed in [
+            "",
+            "nas.local/media",
+            "ftp://nas/media",
+            "smb://nas",
+            "smb://nas/",
+            "smb:///media",
+            "smb://me@nas/media",
+            "smb://me:secret@nas/media",
+            "smb://nas:445/media",
+            "nfs://[fe80::1]:2049/srv",
+            "smb://nas/bad%zz",
+        ] {
+            assert!(share_from_address(typed).is_err(), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn test_typed_shares_are_listed_once() {
+        let share = |address| share_from_address(address).unwrap();
+        let mut shares = vec![share("smb://nas/My%20Share")];
+        add_typed_shares(
+            &mut shares,
+            &[
+                share("smb://nas/My Share"), // discovered already
+                share("nfs://nas/export"),
+                share("nfs://nas/export/"), // typed twice
+            ],
+        );
+        let uris: Vec<&str> = shares.iter().map(|s| s.uri.as_str()).collect();
+        assert_eq!(uris, ["smb://nas/My%20Share", "nfs://nas/export"]);
     }
 
     #[test]

@@ -47,7 +47,7 @@ struct MountRequest<'a> {
 /// duplicated rather than shared, since the helper deliberately has no dependency
 /// on this crate's non-`std` code (kept minimal/auditable, see the helper's doc
 /// comment).
-fn slugify(name: &str) -> String {
+pub(crate) fn slugify(name: &str) -> String {
     name.chars()
         .map(|c| c.to_ascii_lowercase())
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

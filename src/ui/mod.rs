@@ -1,3 +1,4 @@
+mod connect;
 mod refresh;
 pub mod window;
 
