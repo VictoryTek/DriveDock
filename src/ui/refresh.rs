@@ -81,6 +81,8 @@ struct Inner {
     again: Cell<bool>,
     /// Drives and shares with an operation in progress.
     busy: RefCell<HashSet<String>>,
+    /// Those whose operation has ended, still busy until a new refresh starts.
+    finished: RefCell<HashSet<String>>,
 }
 
 impl Refresher {
@@ -96,6 +98,7 @@ impl Refresher {
             running: Cell::new(false),
             again: Cell::new(false),
             busy: Default::default(),
+            finished: Default::default(),
         }))
     }
 
@@ -109,6 +112,10 @@ impl Refresher {
         let this = self.clone();
         glib::spawn_future_local(async move {
             loop {
+                // This run reads the state those operations left behind.
+                for key in this.0.finished.take() {
+                    this.0.busy.borrow_mut().remove(&key);
+                }
                 (this.0.refresh)(this.clone()).await;
                 if !this.0.again.take() {
                     break;
@@ -130,10 +137,11 @@ impl Refresher {
         });
     }
 
-    /// Mark `key` (a device or share URI) as being operated on until the returned
-    /// guard is dropped, which also refreshes. A refresh can rebuild a row while its
-    /// operation runs, and the new row must not offer to start it again.
+    /// Mark `key` (a device or share URI) as being operated on. Dropping the returned
+    /// guard refreshes, and the key stays busy until that refresh starts: a row built
+    /// from state read earlier must not offer to start the operation again.
     pub fn busy(&self, key: &str) -> Busy {
+        self.0.finished.borrow_mut().remove(key);
         self.0.busy.borrow_mut().insert(key.to_string());
         Busy {
             refresher: self.clone(),
@@ -160,7 +168,8 @@ pub struct Busy {
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.refresher.0.busy.borrow_mut().remove(&self.key);
+        let key = std::mem::take(&mut self.key);
+        self.refresher.0.finished.borrow_mut().insert(key);
         self.refresher.now();
     }
 }
@@ -252,25 +261,28 @@ mod tests {
     }
 
     #[test]
-    fn test_an_operation_marks_its_drive_busy_and_refreshes_when_it_ends() {
+    fn test_a_drive_stays_busy_until_a_refresh_started_after_its_operation() {
         on_main_loop(|wait| {
-            let runs = Rc::new(Cell::new(0));
-            let counted = runs.clone();
-            let refresher = Refresher::new(Duration::from_millis(10), move |_| {
-                counted.set(counted.get() + 1);
-                async {}
+            // What each refresh saw of the drive when it was ready to show its rows.
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let recorded = seen.clone();
+            let refresher = Refresher::new(Duration::from_millis(10), move |refresher| {
+                let seen = recorded.clone();
+                async move {
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                    seen.borrow_mut().push(refresher.is_busy("/dev/sda1"));
+                }
             });
 
             let operation = refresher.busy("/dev/sda1");
-            assert!(refresher.is_busy("/dev/sda1"));
             assert!(!refresher.is_busy("/dev/sdb1"));
-            wait(50);
-            assert_eq!(runs.get(), 0);
-
+            refresher.now();
+            wait(20);
+            // The operation ends while that refresh still holds what it read before.
             drop(operation);
-            assert!(!refresher.is_busy("/dev/sda1"));
-            wait(50);
-            assert_eq!(runs.get(), 1);
+            wait(500);
+
+            assert_eq!(*seen.borrow(), [true, false]);
         });
     }
 }
