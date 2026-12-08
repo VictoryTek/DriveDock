@@ -2,7 +2,7 @@ use gtk::prelude::*;
 use gtk::glib;
 use libadwaita as adw;
 use adw::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -164,10 +164,14 @@ impl Window {
         local.now();
         network.now();
 
-        let monitor = Self::watch_volumes(&local);
-        // GIO stops emitting once the last reference to the monitor is dropped.
+        // The closure also keeps the monitor alive: GIO stops emitting once its last
+        // reference is dropped. The monitor is shared, so a closed window disconnects.
+        let (monitor, handlers) = Self::watch_volumes(&local);
+        let handlers = RefCell::new(handlers);
         toolbar_view.connect_destroy(move |_| {
-            let _keep_alive = &monitor;
+            for handler in handlers.take() {
+                monitor.disconnect(handler);
+            }
         });
 
         refresh_btn.connect_clicked(move |_| {
@@ -179,15 +183,16 @@ impl Window {
     }
 
     /// Refresh the local rows when drives are plugged in, removed, mounted or unmounted.
-    fn watch_volumes(refresher: &Refresher) -> gio::VolumeMonitor {
+    /// Share rows are left to the button and their own operations: scanning them is slow.
+    fn watch_volumes(refresher: &Refresher) -> (gio::VolumeMonitor, Vec<glib::SignalHandlerId>) {
         let monitor = gio::VolumeMonitor::get();
         macro_rules! refresh_on {
-            ($($connect:ident),*) => {$({
+            ($($connect:ident),*) => {vec![$({
                 let refresher = refresher.clone();
-                monitor.$connect(move |_, _| refresher.soon());
-            })*};
+                monitor.$connect(move |_, _| refresher.soon())
+            }),*]};
         }
-        refresh_on!(
+        let handlers = refresh_on!(
             connect_volume_added,
             connect_volume_removed,
             connect_volume_changed,
@@ -195,7 +200,7 @@ impl Window {
             connect_mount_removed,
             connect_mount_changed
         );
-        monitor
+        (monitor, handlers)
     }
 
     /// Build the (initially empty) Drives section.
@@ -673,7 +678,6 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
