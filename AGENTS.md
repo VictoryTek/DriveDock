@@ -24,9 +24,9 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
   - `nix/`, `data/polkit/` — packaging, NixOS module, Polkit action
 - Architecture: one Cargo package split by domain, two binaries (the GUI and the privileged mount helper), glib `MainContext` for async.
 - Constraints:
-  - CI: none; preflight runs locally only
+  - CI: `.github/workflows/ci.yml` runs preflight inside `nix develop` on pull requests and pushes to `main`
   - OS: Linux only; bare `cargo` commands need GTK4/libadwaita dev headers. Without them, use the preflight script (it falls back to `nix-shell`) or `nix develop`
-  - Nix: no `flake.lock` is committed, so `nix develop` and `nix build` write one into the tree
+  - Nix: `flake.lock` pins nixpkgs for CI and `nix develop`; change it only on purpose, with `nix flake update`
   - Tests: `cargo test` does not exercise the helper's privileged mount and file operations (they need root)
   - Packaging: the flake exposes `packages.default`, `nixosModules.default`, and `devShells.default`
 
