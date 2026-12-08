@@ -4,11 +4,16 @@ use libadwaita as adw;
 use adw::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::dock;
 use crate::network;
 use crate::system;
 use crate::udisks::Udisks;
+use crate::ui::refresh::{Refresher, RowList};
+
+/// How long volume and mount changes must stop arriving before the list refreshes.
+const REFRESH_DELAY: Duration = Duration::from_millis(500);
 
 /// Main application window
 ///
@@ -120,26 +125,49 @@ impl Window {
         main_box.append(&drives_group);
         main_box.append(&status_widget);
 
-        let drives_group_startup = drives_group.clone();
-        let status_startup = status.clone();
-        glib::spawn_future_local(async move {
-            Self::refresh_drives(&drives_group_startup, &status_startup).await;
+        let rows = RowList::new(drives_group);
+        let refresh_btn_busy = refresh_btn.clone();
+        let refresher = Refresher::new(REFRESH_DELAY, move |refresher| {
+            let rows = rows.clone();
+            let status = status.clone();
+            let button = refresh_btn_busy.clone();
+            async move {
+                button.set_sensitive(false);
+                Self::refresh_drives(&rows, &status, &refresher).await;
+                button.set_sensitive(true);
+            }
+        });
+        refresher.now();
+
+        let monitor = Self::watch_volumes(&refresher);
+        // GIO stops emitting once the last reference to the monitor is dropped.
+        toolbar_view.connect_destroy(move |_| {
+            let _keep_alive = &monitor;
         });
 
-        let drives_group_clone = drives_group.clone();
-        let status_clone = status.clone();
-        refresh_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let drives_group = drives_group_clone.clone();
-            let status = status_clone.clone();
-            let btn_clone = btn.clone();
-            glib::spawn_future_local(async move {
-                Self::refresh_drives(&drives_group, &status).await;
-                btn_clone.set_sensitive(true);
-            });
-        });
+        refresh_btn.connect_clicked(move |_| refresher.now());
 
         toolbar_view.upcast()
+    }
+
+    /// Refresh the list when drives are plugged in, removed, mounted or unmounted.
+    fn watch_volumes(refresher: &Refresher) -> gio::VolumeMonitor {
+        let monitor = gio::VolumeMonitor::get();
+        macro_rules! refresh_on {
+            ($($connect:ident),*) => {$({
+                let refresher = refresher.clone();
+                monitor.$connect(move |_, _| refresher.soon());
+            })*};
+        }
+        refresh_on!(
+            connect_volume_added,
+            connect_volume_removed,
+            connect_volume_changed,
+            connect_mount_added,
+            connect_mount_removed,
+            connect_mount_changed
+        );
+        monitor
     }
 
     /// Build the (initially empty) Drives section.
@@ -193,26 +221,16 @@ impl Window {
         (group.upcast(), StatusHandle { icon, label })
     }
 
-    /// Clear and repopulate the Drives section from both local and network discovery.
-    async fn refresh_drives(group: &adw::PreferencesGroup, status: &StatusHandle) {
-        let mut child = group.first_child();
-        let mut rows_to_remove = Vec::new();
-        while let Some(row) = child {
-            let next = row.next_sibling();
-            rows_to_remove.push(row);
-            child = next;
-        }
-        for row in rows_to_remove {
-            group.remove(&row);
-        }
-
-        let mut any = false;
+    /// Repopulate the Drives section from both local and network discovery. The old
+    /// rows stay up until the new ones are ready. Call it through the `Refresher`.
+    async fn refresh_drives(rows: &RowList, status: &StatusHandle, refresher: &Refresher) {
+        let mut found: Vec<gtk::Widget> = Vec::new();
 
         match system::list_local_drives().await {
             Ok(drives) => {
                 for drive in drives {
-                    group.add(&Self::create_local_drive_row(&drive, group.clone(), status.clone()));
-                    any = true;
+                    let row = Self::create_local_drive_row(&drive, refresher.clone(), status.clone());
+                    found.push(row.upcast());
                 }
             }
             Err(e) => {
@@ -224,8 +242,8 @@ impl Window {
         match network::scan_network_shares().await {
             Ok(shares) => {
                 for share in shares {
-                    group.add(&Self::create_network_share_row(&share, group.clone(), status.clone()));
-                    any = true;
+                    let row = Self::create_network_share_row(&share, refresher.clone(), status.clone());
+                    found.push(row.upcast());
                 }
             }
             Err(e) => {
@@ -234,15 +252,17 @@ impl Window {
             }
         }
 
-        if !any {
+        if found.is_empty() {
             let placeholder = adw::ActionRow::builder()
                 .title("No drives or shares found")
                 .subtitle("Connect a drive or scan again once a network share is available")
                 .build();
             let icon = gtk::Image::from_icon_name("drive-harddisk-symbolic");
             placeholder.add_prefix(&icon);
-            group.add(&placeholder);
+            found.push(placeholder.upcast());
         }
+
+        rows.replace(found);
     }
 
     /// Small "kind" badge shown as a row suffix (e.g. "Local", "SMB", "NFS").
@@ -257,7 +277,7 @@ impl Window {
     /// Create a row for a local drive/partition.
     fn create_local_drive_row(
         drive: &system::MountedDrive,
-        group: adw::PreferencesGroup,
+        refresher: Refresher,
         status: StatusHandle,
     ) -> adw::ActionRow {
         let subtitle = if let Some(mount_point) = &drive.mount_point {
@@ -328,6 +348,7 @@ impl Window {
             let fs_type = drive.fs_type.clone();
             let status = status.clone();
             let check_clone = permanent_check.clone();
+            let refresher = refresher.clone();
 
             connect_permanent_toggle(&permanent_check, move |check, revert| {
                 let Some(mount_point) = mount_point.clone() else {
@@ -339,6 +360,7 @@ impl Window {
                 let fs_type = fs_type.clone();
                 let status = status.clone();
                 let check_clone = check_clone.clone();
+                let refresher = refresher.clone();
                 check.set_sensitive(false);
 
                 glib::spawn_future_local(async move {
@@ -360,7 +382,11 @@ impl Window {
                     .await;
 
                     match result {
-                        Ok(dock_result) => status.set_ok(&dock_result.message),
+                        Ok(dock_result) => {
+                            status.set_ok(&dock_result.message);
+                            // The row may have been rebuilt while this ran.
+                            refresher.now();
+                        }
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
@@ -387,7 +413,7 @@ impl Window {
                 let uuid = drive.uuid.clone();
                 let mount_point = drive.mount_point.clone().unwrap();
                 let status = status.clone();
-                let group = group.clone();
+                let refresher = refresher.clone();
 
                 undock_btn.connect_clicked(move |btn| {
                     btn.set_sensitive(false);
@@ -395,14 +421,14 @@ impl Window {
                     let uuid = uuid.clone();
                     let mount_point = mount_point.clone();
                     let status = status.clone();
-                    let group = group.clone();
+                    let refresher = refresher.clone();
                     let btn_clone = btn.clone();
 
                     glib::spawn_future_local(async move {
                         match system::unmount_drive(&mount_point, &device, uuid.as_deref()).await {
                             Ok(()) => {
                                 status.set_ok(&format!("Undocked {}", mount_point.display()));
-                                Self::refresh_drives(&group, &status).await;
+                                refresher.now();
                             }
                             Err(e) => {
                                 tracing::error!("Failed to undock {}: {e}", mount_point.display());
@@ -430,14 +456,14 @@ impl Window {
             let device = drive.device.clone();
             let uuid = drive.uuid.clone();
             let status = status.clone();
-            let group = group.clone();
+            let refresher = refresher.clone();
 
             dock_btn.connect_clicked(move |btn| {
                 btn.set_sensitive(false);
                 let device = device.clone();
                 let uuid = uuid.clone();
                 let status = status.clone();
-                let group = group.clone();
+                let refresher = refresher.clone();
                 let btn_clone = btn.clone();
 
                 glib::spawn_future_local(async move {
@@ -451,7 +477,7 @@ impl Window {
                     match result {
                         Ok(mount_path) => {
                             status.set_ok(&format!("Docked {device} at {mount_path}"));
-                            Self::refresh_drives(&group, &status).await;
+                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to dock {device}: {e}");
@@ -484,7 +510,7 @@ impl Window {
     /// Create a row for a network share.
     fn create_network_share_row(
         share: &network::NetworkShare,
-        group: adw::PreferencesGroup,
+        refresher: Refresher,
         status: StatusHandle,
     ) -> adw::ActionRow {
         let subtitle = share.uri.clone();
@@ -511,12 +537,14 @@ impl Window {
             let share = share.clone();
             let status = status.clone();
             let check_clone = permanent_check.clone();
+            let refresher = refresher.clone();
 
             connect_permanent_toggle(&permanent_check, move |check, revert| {
                 let enable = check.is_active();
                 let share = share.clone();
                 let status = status.clone();
                 let check_clone = check_clone.clone();
+                let refresher = refresher.clone();
                 check.set_sensitive(false);
                 let parent_window = check.root().and_downcast_ref::<gtk::Window>().cloned();
 
@@ -529,7 +557,11 @@ impl Window {
 
                     let result = network::set_persistent(&share, creds, enable).await;
                     match result {
-                        Ok(dock_result) => status.set_ok(&dock_result.message),
+                        Ok(dock_result) => {
+                            status.set_ok(&dock_result.message);
+                            // The row may have been rebuilt while this ran.
+                            refresher.now();
+                        }
                         Err(e) => {
                             tracing::error!("Failed to toggle permanent dock: {e}");
                             status.set_error(&format!("Failed to update permanent dock: {e}"));
@@ -553,20 +585,20 @@ impl Window {
 
             let share = share.clone();
             let status = status.clone();
-            let group = group.clone();
+            let refresher = refresher.clone();
 
             undock_btn.connect_clicked(move |btn| {
                 btn.set_sensitive(false);
                 let share = share.clone();
                 let status = status.clone();
-                let group = group.clone();
+                let refresher = refresher.clone();
                 let btn_clone = btn.clone();
 
                 glib::spawn_future_local(async move {
                     match network::unmount_share(&share).await {
                         Ok(()) => {
                             status.set_ok(&format!("Undocked {}", share.uri));
-                            Self::refresh_drives(&group, &status).await;
+                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to undock {}: {e}", share.uri);
@@ -588,13 +620,13 @@ impl Window {
 
             let share = share.clone();
             let status = status.clone();
-            let group = group.clone();
+            let refresher = refresher.clone();
 
             dock_btn.connect_clicked(move |btn| {
                 btn.set_sensitive(false);
                 let share = share.clone();
                 let status = status.clone();
-                let group = group.clone();
+                let refresher = refresher.clone();
                 let btn_clone = btn.clone();
                 let parent_window = btn
                     .root()
@@ -611,7 +643,7 @@ impl Window {
                     match network::mount_share(&share, creds).await {
                         Ok(()) => {
                             status.set_ok(&format!("Docked {}", share.uri));
-                            Self::refresh_drives(&group, &status).await;
+                            refresher.now();
                         }
                         Err(e) => {
                             tracing::error!("Failed to dock {}: {e}", share.uri);
@@ -641,23 +673,20 @@ mod tests {
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
-        // CI has no display; GTK widgets cannot be created there.
-        if gtk::init().is_err() {
-            eprintln!("skipped: no display");
-            return;
-        }
-        let check = gtk::CheckButton::new();
-        let requested = Rc::new(RefCell::new(Vec::new()));
-        let requested_in_handler = requested.clone();
-        connect_permanent_toggle(&check, move |check, revert| {
-            requested_in_handler.borrow_mut().push(check.is_active());
-            revert(); // the operation failed
+        crate::ui::gtk_test(|| {
+            let check = gtk::CheckButton::new();
+            let requested = Rc::new(RefCell::new(Vec::new()));
+            let requested_in_handler = requested.clone();
+            connect_permanent_toggle(&check, move |check, revert| {
+                requested_in_handler.borrow_mut().push(check.is_active());
+                revert(); // the operation failed
+            });
+
+            check.set_active(true);
+            check.set_active(true);
+
+            assert!(!check.is_active());
+            assert_eq!(*requested.borrow(), [true, true]);
         });
-
-        check.set_active(true);
-        check.set_active(true);
-
-        assert!(!check.is_active());
-        assert_eq!(*requested.borrow(), [true, true]);
     }
 }
