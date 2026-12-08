@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use crate::dock::{self, DockResult, Os};
-use crate::mount_table::{network_mounts, read_proc_mounts};
+use crate::mount_table::read_proc_mounts;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
 
 /// Credentials collected from the user for a share that requires authentication.
@@ -97,17 +97,19 @@ fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connec
     let mount_point = mount_point_for(share);
     let tag = format!("# drivedock:{}", slugify(&share.display_name));
 
-    let mounted = network_mounts(proc_mounts)
-        .filter(|(_, dir)| *dir == mount_point)
-        .map(|(other, _)| other.to_string());
-    let persisted = fstab
+    let other = proc_mounts
         .lines()
+        .chain(fstab.lines())
         .map(str::trim)
-        .filter(|line| !line.starts_with('#') && line.ends_with(&tag))
-        // The helper writes the spaces of a source as `\040`.
-        .filter_map(|line| line.split_ascii_whitespace().next())
-        .map(|field| field.replace("\\040", " "));
-    if let Some(other) = mounted.chain(persisted).find(|other| *other != source) {
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let (other, dir, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
+            let uses_name = dir == mount_point || line.ends_with(&tag);
+            (uses_name && fs_type != "autofs").then(|| other.replace("\\040", " "))
+        })
+        .find(|other| *other != source);
+    if let Some(other) = other {
         return Connect::NameTaken(other);
     }
 
@@ -126,6 +128,15 @@ pub fn connect_check(share: &NetworkShare) -> Result<Connect> {
         Err(e) => return Err(e).context("failed to read /etc/fstab"),
     };
     Ok(check_connect(share, &proc_mounts, &fstab))
+}
+
+/// The directory to undock `share` from: where it is mounted, which is not
+/// `/mnt/<slug>` if it was docked under another name.
+fn unmount_point(share: &NetworkShare) -> String {
+    match &share.mount_point {
+        Some(dir) => dir.display().to_string(),
+        None => mount_point_for(share),
+    }
 }
 
 /// Locate the privileged helper binary's absolute path.
@@ -250,7 +261,7 @@ pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
     let fs_type = fs_type_for_protocol(&share.protocol).unwrap_or("cifs");
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
-    let mount_point = mount_point_for(share);
+    let mount_point = unmount_point(share);
 
     tracing::info!("Unmounting network share {} at {mount_point}", share.uri);
 
@@ -487,6 +498,28 @@ mod tests {
         assert_eq!(check("smb://nas2/My Music"), Connect::NameTaken("//nas1/My Music".into()));
         assert_eq!(check("smb://nas1/My Music"), Connect::Dock);
         assert_eq!(check("smb://nas2/films"), Connect::Dock);
+    }
+
+    #[test]
+    fn test_connecting_sees_every_use_of_the_mount_point() {
+        let share = crate::network::share_from_address("smb://nas/media").unwrap();
+        let taken = |source: &str| Connect::NameTaken(source.into());
+        let local = "/dev/sdb1 /mnt/media ext4 rw 0 0\n";
+        assert_eq!(check_connect(&share, local, ""), taken("/dev/sdb1"));
+        let untagged = "UUID=12 /mnt/media ext4 defaults 0 2\n";
+        assert_eq!(check_connect(&share, "", untagged), taken("UUID=12"));
+        // systemd's automount placeholder; the share's own fstab line is what counts.
+        let automount = "systemd-1 /mnt/media autofs rw 0 0\n";
+        let own = "//nas/media /mnt/media cifs x-systemd.automount 0 0\n";
+        assert_eq!(check_connect(&share, automount, own), Connect::Dock);
+    }
+
+    #[test]
+    fn test_undock_targets_where_the_share_is_mounted() {
+        let mut share = crate::network::share_from_address("smb://nas/media").unwrap();
+        assert_eq!(unmount_point(&share), "/mnt/media");
+        share.mount_point = Some("/mnt/mediaonnas".into());
+        assert_eq!(unmount_point(&share), "/mnt/mediaonnas");
     }
 
     #[test]

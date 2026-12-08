@@ -97,12 +97,14 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
     Ok(shares)
 }
 
-/// Append the typed shares that are not listed already.
+/// Add the typed shares. One that is listed already takes that row's place, keeping the
+/// name its mount point, credentials and fstab entry are named after.
 fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
-        if !shares.iter().any(|s| mount_source_from_uri(&s.uri) == source) {
-            shares.push(share.clone());
+        match shares.iter_mut().find(|s| mount_source_from_uri(&s.uri) == source) {
+            Some(listed) => *listed = share.clone(),
+            None => shares.push(share.clone()),
         }
     }
 }
@@ -331,13 +333,14 @@ mod tests {
         add_typed_shares(
             &mut shares,
             &[
-                share("smb://nas/My Share"), // discovered already
+                // Discovered already; the typed name is the one it was docked under.
+                share("smb://nas/My Share"),
                 share("nfs://nas/export"),
                 share("nfs://nas/export/"), // typed twice
             ],
         );
         let uris: Vec<&str> = shares.iter().map(|s| s.uri.as_str()).collect();
-        assert_eq!(uris, ["smb://nas/My%20Share", "nfs://nas/export"]);
+        assert_eq!(uris, ["smb://nas/My Share", "nfs://nas/export"]);
     }
 
     #[test]
