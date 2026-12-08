@@ -165,6 +165,20 @@ impl Udisks {
             .map_err(|e| anyhow!("Failed to remove fstab entry: {e}"))
     }
 
+    /// Whether this block device has an `fstab` configuration item, i.e. is
+    /// "permanently docked".
+    pub async fn has_fstab_entry(&self, object: &Object) -> Result<bool> {
+        let block = object
+            .block()
+            .await
+            .map_err(|e| anyhow!("Not a block device: {e}"))?;
+        let configuration = block
+            .configuration()
+            .await
+            .map_err(|e| anyhow!("Failed to read configuration: {e}"))?;
+        Ok(configuration.iter().any(|(ty, _)| ty == "fstab"))
+    }
+
     /// Best-effort lookup of the filesystem UUID for a block device, used to build the
     /// NixOS `fileSystems` config snippet.
     pub async fn uuid_for(&self, object: &Object) -> Option<String> {

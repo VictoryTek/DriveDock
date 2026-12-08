@@ -15,6 +15,8 @@
 use anyhow::Result;
 use gio::prelude::*;
 
+use crate::network::mount::is_persisted;
+
 /// A network share, discovered via GVfs (`network:///`).
 #[derive(Debug, Clone)]
 pub struct NetworkShare {
@@ -30,6 +32,10 @@ pub struct NetworkShare {
     /// Whether this share currently has a real kernel `cifs`/`nfs` mount (per
     /// `/proc/mounts`) - not a GVfs/FUSE mount.
     pub mounted: bool,
+
+    /// Whether `/etc/fstab` holds DriveDock's entry for this share ("permanently
+    /// docked").
+    pub persisted: bool,
 }
 
 impl NetworkShare {
@@ -49,7 +55,8 @@ impl NetworkShare {
 /// Discover network shares by enumerating GVfs's virtual `network:///` root, which
 /// is populated by the `gvfsd-network` backend (itself doing the Avahi/SMB-browsing/
 /// WS-Discovery work DriveDock does not reimplement). Each share's `mounted` flag is
-/// then computed against a live `/proc/mounts` snapshot.
+/// then computed against a live `/proc/mounts` snapshot, and its `persisted` flag
+/// against `/etc/fstab`.
 pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
     let mut shares: Vec<NetworkShare> = match enumerate_network_root().await {
         Ok(discovered) => discovered,
@@ -66,6 +73,15 @@ pub async fn scan_network_shares() -> Result<Vec<NetworkShare>> {
         }
     } else {
         tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
+    }
+
+    match std::fs::read_to_string("/etc/fstab") {
+        Ok(fstab) => {
+            for share in &mut shares {
+                share.persisted = is_persisted(&fstab, &share.display_name);
+            }
+        }
+        Err(e) => tracing::warn!("Failed to read /etc/fstab: {e}"),
     }
 
     tracing::info!("Found {} network shares", shares.len());
@@ -98,6 +114,7 @@ async fn enumerate_network_root() -> Result<Vec<NetworkShare>> {
                         protocol: NetworkShare::protocol_from_uri(&uri),
                         uri,
                         mounted: false,
+                        persisted: false,
                     });
                 }
             }

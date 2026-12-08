@@ -2,6 +2,8 @@ use anyhow::Result;
 use gio::prelude::*;
 use std::path::PathBuf;
 
+use crate::udisks::Udisks;
+
 /// Represents a local drive/partition, projected from `gio::Volume`/`gio::Mount`.
 #[derive(Debug, Clone)]
 pub struct MountedDrive {
@@ -33,6 +35,9 @@ pub struct MountedDrive {
 
     /// Whether this drive is safe to unmount (not a system-critical mount point).
     pub is_safe_to_unmount: bool,
+
+    /// Whether UDisks2 reports an fstab entry for this drive ("permanently docked").
+    pub permanent: bool,
 }
 
 impl MountedDrive {
@@ -92,6 +97,7 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
             used_space: None,
             is_mounted: false,
             is_safe_to_unmount: false,
+            permanent: false,
         };
 
         if let Some(mount) = volume.get_mount() {
@@ -110,8 +116,31 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
         drives.push(drive);
     }
 
+    if let Err(e) = read_permanent_state(&mut drives).await {
+        tracing::warn!("Failed to read permanently-docked state: {e}");
+    }
+
     tracing::info!("Found {} local drives", drives.len());
     Ok(drives)
+}
+
+/// Fill in each drive's `permanent` flag from UDisks2.
+async fn read_permanent_state(drives: &mut [MountedDrive]) -> Result<()> {
+    let udisks = Udisks::new().await?;
+    for drive in drives {
+        let permanent = async {
+            let object = udisks
+                .find_block_object(&drive.device, drive.uuid.as_deref())
+                .await?;
+            udisks.has_fstab_entry(&object).await
+        }
+        .await;
+        match permanent {
+            Ok(permanent) => drive.permanent = permanent,
+            Err(e) => tracing::warn!("Failed to read fstab state of {}: {e}", drive.device),
+        }
+    }
+    Ok(())
 }
 
 /// Query the filesystem type for a mounted root, via GIO's `filesystem::type` attribute.
