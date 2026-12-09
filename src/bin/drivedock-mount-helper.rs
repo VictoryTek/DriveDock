@@ -545,7 +545,7 @@ fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
         .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
 }
 
-/// Whether any `cifs`/`nfs` share is mounted at `mount_point`.
+/// Whether any network share is mounted at `mount_point`.
 fn has_network_mount(proc_mounts: &str, mount_point: &str) -> bool {
     network_mounts(proc_mounts).any(|(_, mount_dir)| mount_dir == mount_point)
 }
