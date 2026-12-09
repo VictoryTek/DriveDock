@@ -56,6 +56,17 @@ fn fs_type_for_protocol(protocol: &str) -> Option<&'static str> {
     }
 }
 
+/// `fs_type_for_protocol` for `share`, or an error saying it cannot be `action`.
+fn require_fs_type(share: &NetworkShare, action: &str) -> Result<&'static str> {
+    fs_type_for_protocol(&share.protocol).ok_or_else(|| {
+        anyhow!(
+            "\"{}\" is a {} share - only SMB/CIFS and NFS shares can be {action}",
+            share.display_name,
+            share.protocol
+        )
+    })
+}
+
 /// Whether `fstab` holds the helper's tagged entry for the share called `share_name`.
 pub(crate) fn is_persisted(fstab: &str, share_name: &str) -> bool {
     let tag = format!("# drivedock:{}", slugify(share_name));
@@ -240,13 +251,7 @@ async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> 
 /// Mount a network share as a real kernel `cifs`/`nfs` mount at `/mnt/<slug>`, via
 /// the privileged helper.
 pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Result<()> {
-    let fs_type = fs_type_for_protocol(&share.protocol).ok_or_else(|| {
-        anyhow!(
-            "\"{}\" is a {} share - only SMB/CIFS and NFS shares can be docked system-wide",
-            share.display_name,
-            share.protocol
-        )
-    })?;
+    let fs_type = require_fs_type(share, "docked system-wide")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
     let mount_point = mount_point_for(share);
@@ -271,7 +276,7 @@ pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Re
 
 /// Unmount a network share previously mounted via `mount_share`.
 pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
-    let fs_type = fs_type_for_protocol(&share.protocol).unwrap_or("cifs");
+    let fs_type = require_fs_type(share, "undocked")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
     let mount_point = unmount_point(share);
@@ -307,13 +312,7 @@ pub async fn set_persistent(
     creds: Option<Credentials>,
     enable: bool,
 ) -> Result<DockResult> {
-    let fs_type = fs_type_for_protocol(&share.protocol).ok_or_else(|| {
-        anyhow!(
-            "\"{}\" is a {} share - only SMB/CIFS and NFS shares can be permanently docked",
-            share.display_name,
-            share.protocol
-        )
-    })?;
+    let fs_type = require_fs_type(share, "permanently docked")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
     let mount_point = mount_point_for(share);
@@ -498,6 +497,26 @@ mod tests {
         assert_eq!(fs_type_for_protocol("SMB"), Some("cifs"));
         assert_eq!(fs_type_for_protocol("NFS"), Some("nfs"));
         assert_eq!(fs_type_for_protocol("WebDAV"), None);
+    }
+
+    #[test]
+    fn test_unmount_share_rejects_an_unsupported_protocol() {
+        // A `dav://` URI has no mount source, so this can never reach `pkexec`.
+        let share = NetworkShare {
+            display_name: "files".to_string(),
+            uri: "dav://nas/files".to_string(),
+            protocol: "WebDAV".to_string(),
+            mount_point: None,
+            persisted: false,
+        };
+        let error = glib::MainContext::new()
+            .block_on(unmount_share(&share))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "\"files\" is a WebDAV share - only SMB/CIFS and NFS shares can be undocked"
+        );
     }
 
     #[test]
