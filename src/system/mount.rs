@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail};
 use std::path::Path;
 
 use crate::dock::{self, DockResult};
+use crate::share_name::slugify;
 use crate::system::local::{is_critical_mount, MountedDrive};
 use crate::udisks::Udisks;
 
@@ -60,6 +61,60 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::
     Ok(())
 }
 
+/// fstab options of a permanent local dock. `nofail` keeps an unplugged drive from
+/// stopping boot (without it `local-fs.target` requires the mount).
+const PERMANENT_OPTIONS: &str = "defaults,nofail";
+
+/// The stable mount point for a permanently docked `drive`: `/mnt/<label>`, or
+/// `/mnt/<uuid>` when the label is empty or has no ASCII letters or digits. If
+/// `mounts` (`/etc/fstab` and `/proc/mounts` text) already uses that directory, or
+/// it holds files (a mount would hide them), unless it is `own_dir`, where the drive
+/// is mounted now, the UUID is appended, so two drives with one label do not
+/// share a mount point. The session path (`/run/media/<user>/..`) only exists while
+/// a user is logged in. `None` if there is neither a label nor a UUID.
+fn permanent_mount_point(
+    label: &str,
+    uuid: &str,
+    mounts: &str,
+    own_dir: Option<&Path>,
+    has_files: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    let uuid = slugify(uuid);
+    let label: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let base = if label.chars().any(|c| c.is_ascii_alphanumeric()) {
+        label
+    } else {
+        uuid.clone()
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let taken = |slug: &str| {
+        let dir = format!("/mnt/{slug}");
+        // The drive's own current mount (e.g. from its removed entry) is not a clash.
+        if own_dir == Some(Path::new(&dir)) {
+            return false;
+        }
+        has_files(Path::new(&dir))
+            || mounts
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_ascii_whitespace().nth(1))
+            .any(|d| Path::new(d) == Path::new(&dir))
+    };
+    let slug = if taken(&base) && !uuid.is_empty() && base != uuid {
+        format!("{base}-{uuid}")
+    } else {
+        base
+    };
+    Some(format!("/mnt/{slug}"))
+}
+
 /// Turn "permanently dock" on or off for `drive`, mounted at `mount_point`.
 ///
 /// On both OSes this performs the UDisks2 `AddConfigurationItem`/
@@ -72,19 +127,38 @@ pub async fn set_permanent(
     mount_point: &Path,
     enable: bool,
 ) -> anyhow::Result<DockResult> {
-    const OPTIONS: &str = "defaults";
     let (udisks, object) = block_object(drive).await?;
-    let mount_point = mount_point.display().to_string();
+    let mount_point = if enable {
+        let mut mounts = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+        mounts.push('\n');
+        mounts.push_str(&crate::mount_table::read_proc_mounts().unwrap_or_default());
+        let label = udisks.label_for(&object).await.unwrap_or_default();
+        let uuid = udisks.uuid_for(&object).await.or_else(|| drive.uuid.clone());
+        permanent_mount_point(
+            &label,
+            uuid.as_deref().unwrap_or_default(),
+            &mounts,
+            Some(mount_point),
+            &|dir| std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        )
+            .ok_or_else(|| anyhow!("{} has no name or UUID to mount it by", drive.device))?
+    } else {
+        // The entry written when enabling, not the session path it is mounted at.
+        drive
+            .fstab_dirs
+            .first()
+            .map_or_else(|| mount_point.display().to_string(), |d| d.display().to_string())
+    };
 
     if enable {
-        dock::fstab::add_entry(&udisks, &object, &mount_point, &drive.fs_type, OPTIONS).await?;
+        dock::fstab::add_entry(&udisks, &object, &mount_point, &drive.fs_type, PERMANENT_OPTIONS).await?;
     } else {
         dock::fstab::remove_entry(&udisks, &object).await?;
     }
 
     let uuid = udisks.uuid_for(&object).await;
     let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
-        dock::nixos::config_snippet_message(&mount_point, &drive.fs_type, OPTIONS, uuid.as_deref())
+        dock::nixos::config_snippet_message(&mount_point, &drive.fs_type, PERMANENT_OPTIONS, uuid.as_deref())
     });
 
     Ok(DockResult { message })
@@ -93,6 +167,58 @@ pub async fn set_permanent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_permanent_options_include_nofail() {
+        assert!(PERMANENT_OPTIONS.split(',').any(|o| o == "nofail"));
+    }
+
+    #[test]
+    fn test_permanent_mount_point_is_stable_not_session_path() {
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", "", None, &|_| false).as_deref(),
+            Some("/mnt/mydisk")
+        );
+    }
+
+    #[test]
+    fn test_permanent_mount_point_falls_back_to_uuid() {
+        for name in ["", "Фото", "--", "_"] {
+            assert_eq!(
+                permanent_mount_point(name, "AB-12", "", None, &|_| false).as_deref(),
+                Some("/mnt/ab-12")
+            );
+        }
+        assert_eq!(permanent_mount_point("", "", "", None, &|_| false), None);
+    }
+
+    #[test]
+    fn test_permanent_mount_point_avoids_a_taken_directory() {
+        let fstab = "UUID=1 /mnt/mydisk ext4 defaults,nofail 0 2\n";
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", fstab, None, &|_| false).as_deref(),
+            Some("/mnt/mydisk-ab-12")
+        );
+    }
+
+    #[test]
+    fn test_permanent_mount_point_keeps_the_drives_own_directory() {
+        let mounts = "/dev/sdb1 /mnt/mydisk ext4 rw 0 0\n";
+        let own = Some(Path::new("/mnt/mydisk"));
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", mounts, own, &|_| true).as_deref(),
+            Some("/mnt/mydisk")
+        );
+    }
+
+    #[test]
+    fn test_permanent_mount_point_avoids_a_directory_with_files() {
+        let has_files = |dir: &Path| dir == Path::new("/mnt/mydisk");
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", "", None, &has_files).as_deref(),
+            Some("/mnt/mydisk-ab-12")
+        );
+    }
 
     #[test]
     fn test_is_critical_mount() {
