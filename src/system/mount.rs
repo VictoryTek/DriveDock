@@ -3,31 +3,12 @@
 //! The local counterpart of `crate::network::mount`. UDisks2 itself performs the
 //! Polkit authorization prompt - no manual `pkexec` subprocess is spawned here.
 
+use anyhow::{anyhow, bail};
 use std::path::Path;
-use thiserror::Error;
 
 use crate::dock::{self, DockResult};
 use crate::system::local::{is_critical_mount, MountedDrive};
 use crate::udisks::Udisks;
-
-/// Errors that can occur during unmount operations
-#[derive(Error, Debug)]
-pub enum UnmountError {
-    #[error("Device is busy: {0}")]
-    DeviceBusy(String),
-
-    #[error("Permission denied: unmounting requires elevated privileges")]
-    PermissionDenied,
-
-    #[error("Mount point not found: {0}")]
-    MountPointNotFound(String),
-
-    #[error("Device is a critical system mount and cannot be unmounted")]
-    CriticalSystemMount,
-
-    #[error("Unmount failed: {0}")]
-    UnmountFailed(String),
-}
 
 /// The UDisks2 object of `drive`, and the connection it was found on.
 async fn block_object(drive: &MountedDrive) -> anyhow::Result<(Udisks, udisks2::Object)> {
@@ -45,13 +26,11 @@ pub async fn mount_drive(drive: &MountedDrive) -> anyhow::Result<String> {
 }
 
 /// Unmount `drive` from `mount_point`, unless that is a critical system mount.
-pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> Result<(), UnmountError> {
+pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::Result<()> {
     tracing::info!("Attempting to unmount: {}", mount_point.display());
 
     if !mount_point.exists() {
-        return Err(UnmountError::MountPointNotFound(
-            mount_point.display().to_string(),
-        ));
+        bail!("Mount point not found: {}", mount_point.display());
     }
 
     if is_critical_mount(mount_point) {
@@ -59,21 +38,19 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> Result<(
             "Attempted to unmount critical system mount: {}",
             mount_point.display()
         );
-        return Err(UnmountError::CriticalSystemMount);
+        bail!("Device is a critical system mount and cannot be unmounted");
     }
 
-    let (udisks, object) = block_object(drive)
-        .await
-        .map_err(|e| UnmountError::UnmountFailed(e.to_string()))?;
+    let (udisks, object) = block_object(drive).await?;
 
     udisks.unmount(&object).await.map_err(|e| {
         let msg = e.to_string();
         if msg.contains("busy") || msg.contains("in use") || msg.contains("Busy") {
-            UnmountError::DeviceBusy(mount_point.display().to_string())
+            anyhow!("Device is busy: {}", mount_point.display())
         } else if msg.contains("NotAuthorized") || msg.contains("permission") {
-            UnmountError::PermissionDenied
+            anyhow!("Permission denied: unmounting requires elevated privileges")
         } else {
-            UnmountError::UnmountFailed(msg)
+            anyhow!("Unmount failed: {msg}")
         }
     })?;
 
@@ -140,6 +117,7 @@ mod tests {
         };
         let result = glib::MainContext::new().block_on(unmount_drive(&drive, Path::new("/")));
 
-        assert!(matches!(result, Err(UnmountError::CriticalSystemMount)), "{result:?}");
+        let err = result.expect_err("a critical mount must be refused");
+        assert!(err.to_string().contains("critical system mount"), "{err}");
     }
 }

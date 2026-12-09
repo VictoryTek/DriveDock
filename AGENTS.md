@@ -41,6 +41,7 @@ Fast verify (also run by the Stop hook): `bash scripts/preflight.sh`
 - The helper runs as root: keep it free of GTK/gio/glib, treat every request field as untrusted, and never take binaries from the caller's `$PATH`.
 - Credentials go in root-only files under `/etc/drivedock/credentials/`, never in `/etc/fstab` or the Nix store.
 - Never unmount critical system mounts (`/`, `/boot`, `/usr`, `/var`, `/home`, `/nix`, `/nix/store`).
+- Errors: the GUI crate returns `anyhow::Result` and builds messages with `anyhow!`/`bail!`; no `thiserror` enums unless a caller matches on the variant. The helper stays `std` only and returns `Result<_, String>`.
 - Never take an irreversible, system-affecting action silently.
 - On NixOS, `nixos-rebuild` regenerates `/etc/fstab`, so the "permanently dock" status message must differ there.
 
