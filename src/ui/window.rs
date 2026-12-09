@@ -7,11 +7,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::dock;
 use crate::network;
 use crate::system;
-use crate::udisks::Udisks;
 use crate::ui::connect::address_dialog;
+use crate::ui::item::{Item, State};
 use crate::ui::refresh::{Busy, DriveRows, Refresher};
 
 /// How long volume and mount changes must stop arriving before the list refreshes.
@@ -79,6 +78,13 @@ impl StatusHandle {
     fn set_error(&self, message: &str) {
         self.icon.set_icon_name(Some("dialog-error-symbolic"));
         self.label.set_label(message);
+    }
+
+    fn report(&self, result: Result<String, String>) {
+        match result {
+            Ok(message) => self.set_ok(&message),
+            Err(message) => self.set_error(&message),
+        }
     }
 }
 
@@ -287,7 +293,8 @@ impl Window {
         match system::list_local_drives().await {
             Ok(drives) => {
                 for drive in drives {
-                    let row = Self::create_local_drive_row(&drive, refresher.clone(), status.clone());
+                    let item = Item::Drive(drive);
+                    let row = Self::create_row(item, refresher.clone(), status.clone());
                     local.push(row.upcast());
                 }
             }
@@ -310,7 +317,8 @@ impl Window {
         match network::scan_network_shares(typed).await {
             Ok(shares) => {
                 for share in shares {
-                    let row = Self::create_network_share_row(&share, refresher.clone(), status.clone());
+                    let item = Item::Share(share);
+                    let row = Self::create_row(item, refresher.clone(), status.clone());
                     network.push(row.upcast());
                 }
             }
@@ -365,366 +373,146 @@ impl Window {
         button
     }
 
-    /// Create a row for a local drive/partition.
-    fn create_local_drive_row(
-        drive: &system::MountedDrive,
-        refresher: Refresher,
-        status: StatusHandle,
-    ) -> adw::ActionRow {
-        let subtitle = if let Some(mount_point) = &drive.mount_point {
-            format!("{} \u{2022} {} \u{2022} {}", drive.device, mount_point.display(), drive.fs_type)
-        } else {
-            format!("{} \u{2022} Not mounted", drive.device)
-        };
-
+    /// A row for a local drive or a network share.
+    fn create_row(item: Item, refresher: Refresher, status: StatusHandle) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(&drive.name)
-            .subtitle(&subtitle)
+            .title(item.title())
+            .subtitle(item.subtitle())
             .build();
+        row.set_sensitive(!refresher.is_busy(&item.key()));
+        row.add_prefix(&gtk::Image::from_icon_name(item.icon()));
+        row.add_suffix(&Self::kind_badge(item.kind()));
 
-        row.set_sensitive(!refresher.is_busy(&drive.device));
-
-        let icon = gtk::Image::from_icon_name(Self::icon_for_drive(drive));
-        row.add_prefix(&icon);
-        row.add_suffix(&Self::kind_badge("Local"));
-
-        // Storage usage visualization, when mounted and stats are available.
-        if let (Some(total), Some(used)) = (drive.total_size, drive.used_space) {
-            let storage_box = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(4)
-                .valign(gtk::Align::Center)
-                .build();
-
-            let used_fraction = if total > 0 { used as f64 / total as f64 } else { 0.0 };
-            let level_bar = gtk::LevelBar::builder()
-                .min_value(0.0)
-                .max_value(1.0)
-                .value(used_fraction)
-                .width_request(120)
-                .build();
-            level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_LOW, 0.75);
-            level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_HIGH, 0.90);
-            level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_FULL, 1.0);
-
-            let available = total.saturating_sub(used);
-            let size_label = gtk::Label::builder()
-                .label(format!(
-                    "{} available of {}",
-                    system::MountedDrive::format_size(available),
-                    system::MountedDrive::format_size(total)
-                ))
-                .css_classes(vec!["caption".to_string(), "dim-label".to_string()])
-                .xalign(0.0)
-                .build();
-
-            storage_box.append(&level_bar);
-            storage_box.append(&size_label);
-            row.add_suffix(&storage_box);
+        if let Some((total, used)) = item.usage() {
+            row.add_suffix(&Self::usage_bar(total, used));
         }
 
-        // "Permanently dock" toggle - only actionable once mounted (a mount point
-        // and filesystem type are required to write the fstab entry), and never for
-        // a drive with a system mount, whose fstab entry must not be removed. The state is set
-        // before the handler is connected, so showing it runs nothing.
-        let permanent_check = gtk::CheckButton::builder()
-            .tooltip_text("Permanently dock (mount automatically at boot)")
-            .valign(gtk::Align::Center)
-            .active(!drive.fstab_dirs.is_empty())
-            .build();
-        permanent_check.set_sensitive(drive.can_toggle_permanent());
+        row.add_suffix(&Self::permanent_check(&item, &refresher, &status));
 
-        {
-            let device = drive.device.clone();
-            let uuid = drive.uuid.clone();
-            let mount_point = drive.mount_point.clone();
-            let fs_type = drive.fs_type.clone();
-            let status = status.clone();
-            let refresher = refresher.clone();
-
-            connect_permanent_toggle(&permanent_check, move |check, revert| {
-                let Some(mount_point) = mount_point.clone() else {
-                    return;
-                };
-                let enable = check.is_active();
-                let device = device.clone();
-                let uuid = uuid.clone();
-                let fs_type = fs_type.clone();
-                let status = status.clone();
-                let refresher = refresher.clone();
-
-                let busy = claim_row(check, &refresher, &device);
-                glib::spawn_future_local(async move {
-                    let _busy = busy;
-                    let result = async {
-                        let udisks = Udisks::new().await?;
-                        let object = udisks
-                            .find_block_object(&device, uuid.as_deref())
-                            .await?;
-                        dock::set_permanent_dock(
-                            &udisks,
-                            &object,
-                            &mount_point.display().to_string(),
-                            &fs_type,
-                            "defaults",
-                            enable,
-                        )
-                        .await
-                    }
-                    .await;
-
-                    match result {
-                        Ok(dock_result) => status.set_ok(&dock_result.message),
-                        Err(e) => {
-                            tracing::error!("Failed to toggle permanent dock: {e}");
-                            status.set_error(&format!("Failed to update permanent dock: {e}"));
-                            revert();
-                        }
-                    }
-                });
-            });
-        }
-        row.add_suffix(&permanent_check);
-
-        if let Some(mount_point) = &drive.mount_point {
-            row.add_suffix(&Self::open_button(mount_point, status.clone()));
+        let state = item.state();
+        if let State::Docked(dir) | State::System(dir) = &state {
+            row.add_suffix(&Self::open_button(dir, status.clone()));
         }
 
-        // Dock/Undock button.
-        if drive.is_mounted {
-            if drive.is_safe_to_unmount {
-                let undock_btn = gtk::Button::builder()
-                    .icon_name("media-eject-symbolic")
-                    .tooltip_text("Undock (unmount) drive")
-                    .valign(gtk::Align::Center)
-                    .build();
-                undock_btn.add_css_class("flat");
-
-                let device = drive.device.clone();
-                let uuid = drive.uuid.clone();
-                let mount_point = drive.mount_point.clone().unwrap();
-                let status = status.clone();
-                let refresher = refresher.clone();
-
-                undock_btn.connect_clicked(move |btn| {
-                    let device = device.clone();
-                    let uuid = uuid.clone();
-                    let mount_point = mount_point.clone();
+        match state {
+            State::Docked(dir) => {
+                let tooltip = format!("Undock (unmount) {}", item.noun());
+                let button = Self::action_button("media-eject-symbolic", &tooltip);
+                button.connect_clicked(move |button| {
+                    let item = item.clone();
+                    let dir = dir.clone();
                     let status = status.clone();
-                    let refresher = refresher.clone();
-
-                    let busy = claim_row(btn, &refresher, &device);
+                    let busy = claim_row(button, &refresher, &item.key());
                     glib::spawn_future_local(async move {
                         let _busy = busy;
-                        match system::unmount_drive(&mount_point, &device, uuid.as_deref()).await {
-                            Ok(()) => {
-                                status.set_ok(&format!("Undocked {}", mount_point.display()));
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to undock {}: {e}", mount_point.display());
-                                status.set_error(&format!("Failed to undock drive: {e}"));
-                            }
-                        }
+                        status.report(item.undock(&dir).await);
                     });
                 });
-
-                row.add_suffix(&undock_btn);
-            } else {
+                row.add_suffix(&button);
+            }
+            State::System(_) => {
                 let lock_icon = gtk::Image::from_icon_name("changes-prevent-symbolic");
                 lock_icon.set_tooltip_text(Some("System drive - cannot undock"));
                 row.add_suffix(&lock_icon);
             }
-        } else {
-            let dock_btn = gtk::Button::builder()
-                .icon_name("list-add-symbolic")
-                .tooltip_text("Dock (mount) drive")
-                .valign(gtk::Align::Center)
-                .build();
-            dock_btn.add_css_class("flat");
-
-            let device = drive.device.clone();
-            let uuid = drive.uuid.clone();
-            let status = status.clone();
-            let refresher = refresher.clone();
-
-            dock_btn.connect_clicked(move |btn| {
-                let device = device.clone();
-                let uuid = uuid.clone();
-                let status = status.clone();
-                let refresher = refresher.clone();
-
-                let busy = claim_row(btn, &refresher, &device);
-                glib::spawn_future_local(async move {
-                    let _busy = busy;
-                    let result = async {
-                        let udisks = Udisks::new().await?;
-                        let object = udisks.find_block_object(&device, uuid.as_deref()).await?;
-                        udisks.mount(&object).await
-                    }
-                    .await;
-
-                    match result {
-                        Ok(mount_path) => {
-                            status.set_ok(&format!("Docked {device} at {mount_path}"));
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to dock {device}: {e}");
-                            status.set_error(&format!("Failed to dock drive: {e}"));
-                        }
-                    }
+            State::Undocked => {
+                let tooltip = format!("Dock (mount) {}", item.noun());
+                let button = Self::action_button("list-add-symbolic", &tooltip);
+                button.connect_clicked(move |button| {
+                    let parent = button.root().and_downcast::<gtk::Window>();
+                    let busy = claim_row(button, &refresher, &item.key());
+                    Self::dock_item(item.clone(), parent, status.clone(), busy);
                 });
-            });
-
-            row.add_suffix(&dock_btn);
+                row.add_suffix(&button);
+            }
         }
 
         row
     }
 
-    /// Select appropriate icon for drive type
-    fn icon_for_drive(drive: &system::MountedDrive) -> &'static str {
-        if drive.device.contains("nvme") {
-            "drive-harddisk-solidstate-symbolic"
-        } else if drive.device.contains("mmcblk") {
-            "media-flash-sd-symbolic"
-        } else if drive.device.contains("loop") {
-            "media-optical-symbolic"
-        } else {
-            "drive-harddisk-symbolic"
-        }
-    }
-
-    /// Create a row for a network share.
-    fn create_network_share_row(
-        share: &network::NetworkShare,
-        refresher: Refresher,
-        status: StatusHandle,
-    ) -> adw::ActionRow {
-        let subtitle = share.uri.clone();
-
-        let row = adw::ActionRow::builder()
-            .title(&share.display_name)
-            .subtitle(&subtitle)
+    /// Storage usage, shown on the rows of mounted drives.
+    fn usage_bar(total: u64, used: u64) -> gtk::Box {
+        let storage_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .valign(gtk::Align::Center)
             .build();
 
-        row.set_sensitive(!refresher.is_busy(&share.busy_key()));
+        let used_fraction = if total > 0 { used as f64 / total as f64 } else { 0.0 };
+        let level_bar = gtk::LevelBar::builder()
+            .min_value(0.0)
+            .max_value(1.0)
+            .value(used_fraction)
+            .width_request(120)
+            .build();
+        level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_LOW, 0.75);
+        level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_HIGH, 0.90);
+        level_bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_FULL, 1.0);
 
-        let icon = gtk::Image::from_icon_name("folder-remote-symbolic");
-        row.add_prefix(&icon);
-        row.add_suffix(&Self::kind_badge(&share.protocol));
+        let available = total.saturating_sub(used);
+        let size_label = gtk::Label::builder()
+            .label(format!(
+                "{} available of {}",
+                system::MountedDrive::format_size(available),
+                system::MountedDrive::format_size(total)
+            ))
+            .css_classes(vec!["caption".to_string(), "dim-label".to_string()])
+            .xalign(0.0)
+            .build();
 
-        // "Permanently dock" toggle - now a real `/etc/fstab` entry (via the
-        // privileged helper), same guarantee as local drives, instead of the old
-        // GVfs-era re-mount-on-login workaround.
-        let permanent_check = gtk::CheckButton::builder()
+        storage_box.append(&level_bar);
+        storage_box.append(&size_label);
+        storage_box
+    }
+
+    /// The "permanently dock" box. The state is set before the handler is connected,
+    /// so showing it runs nothing.
+    fn permanent_check(
+        item: &Item,
+        refresher: &Refresher,
+        status: &StatusHandle,
+    ) -> gtk::CheckButton {
+        let check = gtk::CheckButton::builder()
             .tooltip_text("Permanently dock (mount automatically at boot)")
             .valign(gtk::Align::Center)
-            .active(share.persisted)
+            .active(item.is_permanent())
             .build();
+        check.set_sensitive(item.can_toggle_permanent());
 
-        {
-            let share = share.clone();
+        let item = item.clone();
+        let refresher = refresher.clone();
+        let status = status.clone();
+        connect_permanent_toggle(&check, move |check, revert| {
+            let enable = check.is_active();
+            let parent = check.root().and_downcast::<gtk::Window>();
+            let item = item.clone();
             let status = status.clone();
-            let refresher = refresher.clone();
-
-            connect_permanent_toggle(&permanent_check, move |check, revert| {
-                let enable = check.is_active();
-                let share = share.clone();
-                let status = status.clone();
-                let refresher = refresher.clone();
-                let parent_window = check.root().and_downcast_ref::<gtk::Window>().cloned();
-
-                let busy = claim_row(check, &refresher, &share.busy_key());
-                glib::spawn_future_local(async move {
-                    let _busy = busy;
-                    let needed = enable && share.protocol == "SMB";
-                    let ask = network::collect_credentials(parent_window.as_ref());
-                    let Ok(creds) = network::credentials_for(needed, ask).await else {
-                        revert();
-                        return;
-                    };
-
-                    let result = network::set_persistent(&share, creds, enable).await;
-                    match result {
-                        Ok(dock_result) => status.set_ok(&dock_result.message),
-                        Err(e) => {
-                            tracing::error!("Failed to toggle permanent dock: {e}");
-                            status.set_error(&format!("Failed to update permanent dock: {e}"));
-                            revert();
-                        }
-                    }
-                });
+            let busy = claim_row(check, &refresher, &item.key());
+            glib::spawn_future_local(async move {
+                let _busy = busy;
+                let outcome = item.set_permanent(enable, parent.as_ref()).await;
+                if !matches!(outcome, Some(Ok(_))) {
+                    revert();
+                }
+                if let Some(result) = outcome {
+                    status.report(result);
+                }
             });
-        }
-        row.add_suffix(&permanent_check);
+        });
 
-        if let Some(mount_point) = &share.mount_point {
-            row.add_suffix(&Self::open_button(mount_point, status.clone()));
-        }
+        check
+    }
 
-        // Dock/Undock button.
-        if share.mount_point.is_some() {
-            let undock_btn = gtk::Button::builder()
-                .icon_name("media-eject-symbolic")
-                .tooltip_text("Undock (unmount) share")
-                .valign(gtk::Align::Center)
-                .build();
-            undock_btn.add_css_class("flat");
-
-            let share = share.clone();
-            let status = status.clone();
-            let refresher = refresher.clone();
-
-            undock_btn.connect_clicked(move |btn| {
-                let share = share.clone();
-                let status = status.clone();
-                let refresher = refresher.clone();
-
-                let busy = claim_row(btn, &refresher, &share.busy_key());
-                glib::spawn_future_local(async move {
-                    let _busy = busy;
-                    match network::unmount_share(&share).await {
-                        Ok(()) => {
-                            status.set_ok(&format!("Undocked {}", share.uri));
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to undock {}: {e}", share.uri);
-                            status.set_error(&format!("Failed to undock share: {e}"));
-                        }
-                    }
-                });
-            });
-
-            row.add_suffix(&undock_btn);
-        } else {
-            let dock_btn = gtk::Button::builder()
-                .icon_name("list-add-symbolic")
-                .tooltip_text("Dock (mount) share")
-                .valign(gtk::Align::Center)
-                .build();
-            dock_btn.add_css_class("flat");
-
-            let share = share.clone();
-            let status = status.clone();
-            let refresher = refresher.clone();
-
-            dock_btn.connect_clicked(move |btn| {
-                let share = share.clone();
-                let status = status.clone();
-                let refresher = refresher.clone();
-                let parent_window = btn
-                    .root()
-                    .and_downcast_ref::<gtk::Window>()
-                    .cloned();
-
-                let busy = claim_row(btn, &refresher, &share.busy_key());
-                Self::dock_share(share, parent_window, status, busy);
-            });
-
-            row.add_suffix(&dock_btn);
-        }
-
-        row
+    /// A flat icon button for a row action.
+    fn action_button(icon: &str, tooltip: &str) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .icon_name(icon)
+            .tooltip_text(tooltip)
+            .valign(gtk::Align::Center)
+            .build();
+        // Added, not set in the builder, which would drop GTK's "image-button".
+        button.add_css_class("flat");
+        button
     }
 
     /// List a share typed by the user in `typed`, and dock it if it is not docked.
@@ -757,36 +545,18 @@ impl Window {
             status.set_ok(&format!("{} is already docked at {}", share.uri, dir.display()));
         } else if !refresher.is_busy(&key) {
             let busy = refresher.busy(&key);
-            Self::dock_share(share, parent, status.clone(), busy);
+            Self::dock_item(Item::Share(share), parent, status.clone(), busy);
         }
         // Lists the new row.
         refresher.now();
     }
 
-    /// Mount `share`, asking for credentials first if it is SMB; cancelling that
-    /// mounts nothing. `busy` is held until this ends.
-    fn dock_share(
-        share: network::NetworkShare,
-        parent: Option<gtk::Window>,
-        status: StatusHandle,
-        busy: Busy,
-    ) {
+    /// Dock `item`. `busy` is held until this ends.
+    fn dock_item(item: Item, parent: Option<gtk::Window>, status: StatusHandle, busy: Busy) {
         glib::spawn_future_local(async move {
             let _busy = busy;
-            let needed = share.protocol == "SMB";
-            let ask = network::collect_credentials(parent.as_ref());
-            let Ok(creds) = network::credentials_for(needed, ask).await else {
-                return;
-            };
-
-            match network::mount_share(&share, creds).await {
-                Ok(()) => {
-                    status.set_ok(&format!("Docked {}", share.uri));
-                }
-                Err(e) => {
-                    tracing::error!("Failed to dock {}: {e}", share.uri);
-                    status.set_error(&format!("Failed to dock share: {e}"));
-                }
+            if let Some(result) = item.dock(parent.as_ref()).await {
+                status.report(result);
             }
         });
     }
@@ -800,6 +570,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::item::fixtures::{drive, share};
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
@@ -820,14 +591,41 @@ mod tests {
         });
     }
 
-    fn offers_open_in_files(widget: &gtk::Widget) -> bool {
-        widget.tooltip_text().as_deref() == Some("Open in Files")
-            || std::iter::successors(widget.first_child(), |child| child.next_sibling())
-                .any(|child| offers_open_in_files(&child))
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut all = vec![widget.clone()];
+        for child in std::iter::successors(widget.first_child(), |child| child.next_sibling()) {
+            all.extend(descendants(&child));
+        }
+        all
+    }
+
+    /// What a row offers: its action tooltips, and the "permanently dock" box's
+    /// (ticked, enabled).
+    fn offered(row: &adw::ActionRow) -> (Vec<String>, (bool, bool)) {
+        let widgets = descendants(row.upcast_ref());
+        let check = widgets
+            .iter()
+            .find_map(|widget| widget.downcast_ref::<gtk::CheckButton>())
+            .expect("a permanently dock box");
+        for button in widgets.iter().filter(|widget| widget.is::<gtk::Button>()) {
+            let tooltip = button.tooltip_text().unwrap_or_default();
+            if tooltip.starts_with("Dock") || tooltip.starts_with("Undock") {
+                // GTK's own class for icon buttons, which sizes them.
+                assert!(button.has_css_class("image-button"), "{tooltip}");
+            }
+        }
+        let tooltips = widgets
+            .iter()
+            .filter_map(|widget| widget.tooltip_text())
+            .map(|text| text.to_string())
+            .collect();
+        (tooltips, (check.is_active(), check.is_sensitive()))
     }
 
     #[test]
-    fn test_only_mounted_rows_offer_open_in_files() {
+    fn test_rows_offer_the_actions_their_state_allows() {
+        const BOX: &str = "Permanently dock (mount automatically at boot)";
+        const OPEN: &str = "Open in Files";
         crate::ui::gtk_test(|| {
             adw::init().unwrap();
             let refresher = Refresher::new(REFRESH_DELAY, |_| async {});
@@ -835,38 +633,29 @@ mod tests {
                 icon: gtk::Image::new(),
                 label: gtk::Label::new(None),
             };
+            let row = |item| offered(&Window::create_row(item, refresher.clone(), status.clone()));
+            let tooltips = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
-            for mount_point in [None, Some("/"), Some("/mnt/data")] {
-                let mount_point = mount_point.map(std::path::PathBuf::from);
-                let mounted = mount_point.is_some();
-                let drive = system::MountedDrive {
-                    device: "/dev/sda1".to_string(),
-                    name: "data".to_string(),
-                    uuid: None,
-                    mount_point: mount_point.clone(),
-                    fs_type: "ext4".to_string(),
-                    total_size: None,
-                    used_space: None,
-                    is_mounted: mounted,
-                    is_safe_to_unmount: mount_point.as_deref()
-                        == Some(std::path::Path::new("/mnt/data")),
-                    fstab_dirs: Vec::new(),
-                };
-                let share = network::NetworkShare {
-                    display_name: "media".to_string(),
-                    uri: "smb://fileserver/media".to_string(),
-                    protocol: "SMB".to_string(),
-                    mount_point: mount_point.clone(),
-                    persisted: false,
-                };
-                let rows = [
-                    Window::create_local_drive_row(&drive, refresher.clone(), status.clone()),
-                    Window::create_network_share_row(&share, refresher.clone(), status.clone()),
-                ];
-                for row in rows {
-                    assert_eq!(offers_open_in_files(row.upcast_ref()), mounted, "{mount_point:?}");
-                }
-            }
+            assert_eq!(
+                row(drive(None, false)),
+                (tooltips(&[BOX, "Dock (mount) drive"]), (false, false))
+            );
+            assert_eq!(
+                row(drive(Some("/mnt/data"), true)),
+                (tooltips(&[BOX, OPEN, "Undock (unmount) drive"]), (false, true))
+            );
+            assert_eq!(
+                row(drive(Some("/"), false)),
+                (tooltips(&[BOX, OPEN, "System drive - cannot undock"]), (false, false))
+            );
+            assert_eq!(
+                row(share(None, true)),
+                (tooltips(&[BOX, "Dock (mount) share"]), (true, true))
+            );
+            assert_eq!(
+                row(share(Some("/mnt/media"), false)),
+                (tooltips(&[BOX, OPEN, "Undock (unmount) share"]), (false, true))
+            );
         });
     }
 }
