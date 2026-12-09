@@ -1,7 +1,7 @@
 //! Reading `/proc/mounts`, shared by the GUI and the privileged mount helper (which
 //! includes this file by path). `std` only, so the helper stays free of GTK/gio/glib.
 
-/// The `(source, mount point)` of each `cifs`/`smb3`/`nfs` mount in a `/proc/mounts`
+/// The `(source, mount point)` of each network mount in a `/proc/mounts`
 /// snapshot, with the kernel's escapes decoded.
 pub fn network_mounts(proc_mounts: &str) -> impl Iterator<Item = (String, String)> + '_ {
     const NETWORK_FS_TYPES: &[&str] = &["cifs", "smb3", "nfs", "nfs4"];

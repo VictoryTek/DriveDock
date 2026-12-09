@@ -21,7 +21,7 @@
 //!   `# drivedock:<slug>`-tagged line.
 //! - `unpersist`: inverse of `persist`; also deletes the credentials file.
 //!
-//! All decision logic (slug sanitization, fstab line generation/matching, the
+//! All decision logic (fstab line generation/matching, the
 //! `/proc/mounts` idempotency check) is implemented as pure functions, unit-tested
 //! below, as is the locked rewrite (against temporary files). The privileged I/O
 //! itself (mkdir, file writes as root, `mount(2)` via `mount.cifs`/`mount.nfs`)
@@ -537,9 +537,8 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `/proc/mounts` contents and check whether `mount_point` is currently
-/// mounted with a `cifs`/`smb3`/`nfs`/`nfs4` filesystem whose source matches
-/// `source`.
+/// Parse `/proc/mounts` contents and check whether `mount_point` is currently a
+/// network mount whose source matches `source`.
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
     network_mounts(proc_mounts)
         .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
