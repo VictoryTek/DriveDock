@@ -369,7 +369,12 @@ fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), Strin
 /// Holding an exclusive `flock` on `lock_path`, read `path`, run `transform` over
 /// its contents, and replace it atomically (temp file + `rename()`). The temp file
 /// and then the directory are synced, so a crash leaves the old or the new file.
+/// How long to wait for a lock before giving up, so that one stalled mount cannot hold
+/// up every later request for good.
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Take an exclusive `flock` on `lock_path`, held until the returned file is dropped.
+/// Fails if another request holds it for longer than `LOCK_TIMEOUT`.
 fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
     let lock = OpenOptions::new()
         .write(true)
@@ -378,17 +383,25 @@ fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
         .open(lock_path)
         .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
 
-    // SAFETY: the fd is valid and owned by `lock` for the duration of this call;
-    // `flock` operates only on that fd.
-    let lock_result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
-    if lock_result != 0 {
-        return Err(format!(
-            "failed to lock {}: {}",
-            lock_path.display(),
-            std::io::Error::last_os_error()
-        ));
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: the fd is valid and owned by `lock` for the duration of this call;
+        // `flock` operates only on that fd.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(format!("failed to lock {}: {error}", lock_path.display()));
+        }
+        if start.elapsed() >= LOCK_TIMEOUT {
+            return Err(format!(
+                "another DriveDock operation is still running ({} is locked); try again later",
+                lock_path.display()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(lock)
 }
 
 fn rewrite_locked(
