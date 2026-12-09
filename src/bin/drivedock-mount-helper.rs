@@ -663,8 +663,9 @@ fn mount_options(options: &str, cred_path: Option<&Path>) -> String {
 
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
-/// `nofail` is always included. `_netdev` is always included, and is mandatory (without it, systemd's fstab
-/// generator does not order the mount after network availability).
+/// `nofail` (an unreachable share must not stop boot) and `_netdev` (without it,
+/// systemd's fstab generator does not order the mount after network availability)
+/// are always included.
 fn build_fstab_line(
     source: &str,
     mount_point: &str,
