@@ -111,11 +111,11 @@ fn permanent_mount_point(
         }
         has_files(Path::new(&dir))
             || mounts
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.starts_with('#'))
-                .filter_map(|l| l.split_ascii_whitespace().nth(1))
-                .any(|d| Path::new(d) == Path::new(&dir))
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_ascii_whitespace().nth(1))
+            .any(|d| Path::new(d) == Path::new(&dir))
     };
     let slug = if taken(&base) && !uuid.is_empty() && base != uuid {
         format!("{base}-{uuid}")
@@ -143,10 +143,7 @@ pub async fn set_permanent(
         mounts.push('\n');
         mounts.push_str(&crate::mount_table::read_proc_mounts().unwrap_or_default());
         let label = udisks.label_for(&object).await.unwrap_or_default();
-        let uuid = udisks
-            .uuid_for(&object)
-            .await
-            .or_else(|| drive.uuid.clone());
+        let uuid = udisks.uuid_for(&object).await.or_else(|| drive.uuid.clone());
         permanent_mount_point(
             &label,
             uuid.as_deref().unwrap_or_default(),
@@ -154,36 +151,24 @@ pub async fn set_permanent(
             Some(mount_point),
             &|dir| std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
         )
-        .ok_or_else(|| anyhow!("{} has no name or UUID to mount it by", drive.device))?
+            .ok_or_else(|| anyhow!("{} has no name or UUID to mount it by", drive.device))?
     } else {
         // The entry written when enabling, not the session path it is mounted at.
-        drive.fstab_dirs.first().map_or_else(
-            || mount_point.display().to_string(),
-            |d| d.display().to_string(),
-        )
+        drive
+            .fstab_dirs
+            .first()
+            .map_or_else(|| mount_point.display().to_string(), |d| d.display().to_string())
     };
 
     if enable {
-        dock::fstab::add_entry(
-            &udisks,
-            &object,
-            &mount_point,
-            &drive.fs_type,
-            PERMANENT_OPTIONS,
-        )
-        .await?;
+        dock::fstab::add_entry(&udisks, &object, &mount_point, &drive.fs_type, PERMANENT_OPTIONS).await?;
     } else {
         dock::fstab::remove_entry(&udisks, &object).await?;
     }
 
     let uuid = udisks.uuid_for(&object).await;
     let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
-        dock::nixos::config_snippet_message(
-            &mount_point,
-            &drive.fs_type,
-            PERMANENT_OPTIONS,
-            uuid.as_deref(),
-        )
+        dock::nixos::config_snippet_message(&mount_point, &drive.fs_type, PERMANENT_OPTIONS, uuid.as_deref())
     });
 
     Ok(DockResult { message })
@@ -261,10 +246,7 @@ mod tests {
         assert_eq!(busy.to_string(), "Device is busy: /mnt/data");
 
         let denied = unmount_error(anyhow::Error::new(udisks2::Error::NotAuthorized), mp);
-        assert!(
-            denied.to_string().starts_with("Permission denied"),
-            "{denied}"
-        );
+        assert!(denied.to_string().starts_with("Permission denied"), "{denied}");
 
         // Message text that merely mentions "busy" is not a busy error.
         let other = unmount_error(anyhow!("the busy bee permission"), mp);

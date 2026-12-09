@@ -19,7 +19,9 @@ fn main() -> glib::ExitCode {
 
     // Create a new libadwaita application
     // Using libadwaita::Application ensures proper integration with GNOME
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .build();
 
     // X11 window icon; Wayland shells take it from the desktop file instead.
     // Must wait for `startup`, which is when GTK is initialised.

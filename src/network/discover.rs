@@ -102,10 +102,7 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
 fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
-        if !shares
-            .iter()
-            .any(|s| mount_source_from_uri(&s.uri) == source)
-        {
+        if !shares.iter().any(|s| mount_source_from_uri(&s.uri) == source) {
             shares.push(share.clone());
         }
     }
@@ -144,9 +141,7 @@ fn is_helper_mount_point(dir: &str) -> bool {
     dir.strip_prefix("/mnt/").is_some_and(|name| {
         !name.is_empty()
             && !name.contains("..")
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     })
 }
 
@@ -246,10 +241,7 @@ pub fn share_from_address(address: &str) -> Result<NetworkShare, &'static str> {
     const EXPECTED: &str = "Enter an address such as smb://server/share or nfs://server/export";
     let (scheme, rest) = address.trim().split_once("://").ok_or(EXPECTED)?;
     let scheme = scheme.to_ascii_lowercase();
-    if !matches!(
-        NetworkShare::protocol_from_uri(&scheme).as_str(),
-        "SMB" | "NFS"
-    ) {
+    if !matches!(NetworkShare::protocol_from_uri(&scheme).as_str(), "SMB" | "NFS") {
         return Err("Only smb:// and nfs:// shares can be docked");
     }
     let mut parts = rest.split('/');
@@ -333,47 +325,19 @@ mod tests {
     fn test_protocol_from_uri() {
         assert_eq!(NetworkShare::protocol_from_uri("smb://host/share"), "SMB");
         assert_eq!(NetworkShare::protocol_from_uri("nfs://host/export"), "NFS");
-        assert_eq!(
-            NetworkShare::protocol_from_uri("dav://host/share"),
-            "WebDAV"
-        );
+        assert_eq!(NetworkShare::protocol_from_uri("dav://host/share"), "WebDAV");
     }
 
     #[test]
     fn test_share_from_address_names_the_share_after_its_path() {
         // (typed, URI, name, protocol)
         let cases = [
-            (
-                "smb://nas.local/media",
-                "smb://nas.local/media",
-                "media",
-                "SMB",
-            ),
-            (
-                "  SMB://nas.local/media/  ",
-                "smb://nas.local/media",
-                "media",
-                "SMB",
-            ),
+            ("smb://nas.local/media", "smb://nas.local/media", "media", "SMB"),
+            ("  SMB://nas.local/media/  ", "smb://nas.local/media", "media", "SMB"),
             ("cifs://nas//media", "cifs://nas/media", "media", "SMB"),
-            (
-                "nfs://nas/export/films",
-                "nfs://nas/export/films",
-                "films",
-                "NFS",
-            ),
-            (
-                "smb://nas/My%20Share",
-                "smb://nas/My%20Share",
-                "My Share",
-                "SMB",
-            ),
-            (
-                "smb://nas/My Share",
-                "smb://nas/My Share",
-                "My Share",
-                "SMB",
-            ),
+            ("nfs://nas/export/films", "nfs://nas/export/films", "films", "NFS"),
+            ("smb://nas/My%20Share", "smb://nas/My%20Share", "My Share", "SMB"),
+            ("smb://nas/My Share", "smb://nas/My Share", "My Share", "SMB"),
             ("nfs://[fe80::1]/srv", "nfs://[fe80::1]/srv", "srv", "NFS"),
             // No ASCII letter or digit to name a mount point after.
             ("smb://nas/Фото", "smb://nas/Фото", "Фото", "SMB"),
@@ -381,11 +345,7 @@ mod tests {
         for (typed, uri, name, protocol) in cases {
             let share = share_from_address(typed).unwrap();
             assert_eq!(
-                (
-                    share.uri.as_str(),
-                    share.display_name.as_str(),
-                    share.protocol.as_str()
-                ),
+                (share.uri.as_str(), share.display_name.as_str(), share.protocol.as_str()),
                 (uri, name, protocol),
                 "{typed}"
             );
@@ -442,28 +402,14 @@ mod tests {
         add_unlisted_mounts(&mut shares, proc_mounts);
         let listed: Vec<_> = shares
             .iter()
-            .map(|s| {
-                (
-                    s.uri.as_str(),
-                    s.display_name.as_str(),
-                    s.mount_point.clone(),
-                )
-            })
+            .map(|s| (s.uri.as_str(), s.display_name.as_str(), s.mount_point.clone()))
             .collect();
         assert_eq!(
             listed,
             [
                 ("smb://nas/media", "media", None),
-                (
-                    "smb://nas/My%20Share",
-                    "My Share",
-                    Some(PathBuf::from("/mnt/my-share"))
-                ),
-                (
-                    "nfs://nas/export/films",
-                    "films",
-                    Some(PathBuf::from("/mnt/films"))
-                ),
+                ("smb://nas/My%20Share", "My Share", Some(PathBuf::from("/mnt/my-share"))),
+                ("nfs://nas/export/films", "films", Some(PathBuf::from("/mnt/films"))),
             ]
         );
         assert_eq!(shares[1].protocol, "SMB");
@@ -531,10 +477,7 @@ mod tests {
             network_mount_point(proc_mounts, "smb://fileserver/My%20Share"),
             Some(PathBuf::from("/srv/team files"))
         );
-        assert_eq!(
-            network_mount_point(proc_mounts, "smb://fileserver/other"),
-            None
-        );
+        assert_eq!(network_mount_point(proc_mounts, "smb://fileserver/other"), None);
     }
 
     #[test]

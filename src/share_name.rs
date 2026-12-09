@@ -46,8 +46,8 @@ pub fn source_using_slug(
             let mut fields = line.split_ascii_whitespace();
             let (other, dir, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
             // Compared as paths: fstab may write `/mnt/name/`.
-            let uses_slug = std::path::Path::new(dir) == std::path::Path::new(mount_point)
-                || line.ends_with(&tag);
+            let uses_slug =
+                std::path::Path::new(dir) == std::path::Path::new(mount_point) || line.ends_with(&tag);
             (uses_slug && fs_type != "autofs").then(|| other.replace("\\040", " "))
         })
         .find(|other| other != source)
@@ -83,16 +83,10 @@ mod tests {
         let using = |slug: &str, source: &str| {
             source_using_slug(mounts, fstab, slug, &format!("/mnt/{slug}"), source)
         };
-        assert_eq!(
-            using("media", "//nas2/media").as_deref(),
-            Some("//nas1/media")
-        );
+        assert_eq!(using("media", "//nas2/media").as_deref(), Some("//nas1/media"));
         assert_eq!(using("media", "//nas1/media"), None, "its own entry");
         assert_eq!(using("disk", "//nas/disk").as_deref(), Some("UUID=1"));
-        assert_eq!(
-            using("music", "//nas2/My Music").as_deref(),
-            Some("//nas1/My Music")
-        );
+        assert_eq!(using("music", "//nas2/My Music").as_deref(), Some("//nas1/My Music"));
         assert_eq!(using("tv", "//nas/tv"), None, "automount placeholder");
         assert_eq!(using("music2", "//nas/x"), None);
     }

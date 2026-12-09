@@ -1,7 +1,7 @@
 //! Keeping the Drives list up to date.
 
-use adw::prelude::*;
 use libadwaita as adw;
+use adw::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;

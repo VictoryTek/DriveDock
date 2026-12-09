@@ -37,7 +37,11 @@ impl Udisks {
     /// Prefers matching by filesystem UUID (stable across device renumbering), and
     /// falls back to matching the raw device path (e.g. "/dev/sdb1") against each
     /// block object's `Device` property when no UUID is available.
-    pub async fn find_block_object(&self, unix_device: &str, uuid: Option<&str>) -> Result<Object> {
+    pub async fn find_block_object(
+        &self,
+        unix_device: &str,
+        uuid: Option<&str>,
+    ) -> Result<Object> {
         if let Some(uuid) = uuid.filter(|u| !u.is_empty()) {
             if let Some(block) = self.client.block_for_uuid(uuid).await.into_iter().next() {
                 let path = block.inner().path().to_owned();
@@ -192,7 +196,9 @@ impl Udisks {
 }
 
 /// This block device's `fstab` configuration items.
-async fn fstab_items(block: &BlockProxy<'_>) -> Result<Vec<(String, HashMap<String, OwnedValue>)>> {
+async fn fstab_items(
+    block: &BlockProxy<'_>,
+) -> Result<Vec<(String, HashMap<String, OwnedValue>)>> {
     let configuration = block
         .configuration()
         .await
