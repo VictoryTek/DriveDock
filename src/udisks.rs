@@ -102,7 +102,8 @@ impl Udisks {
         filesystem
             .unmount(HashMap::new())
             .await
-            .map_err(|e| anyhow!("UDisks2 unmount failed: {e}"))
+            // Keep the typed error, so callers can match the D-Bus error name.
+            .map_err(anyhow::Error::new)
     }
 
     /// Add a `fstab` configuration item for this block device, so it mounts at
