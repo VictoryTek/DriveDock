@@ -517,13 +517,13 @@ impl Window {
 
     /// List a share typed by the user in `typed`, and dock it if it is not docked.
     fn connect_share(
-        mut share: network::NetworkShare,
+        share: network::NetworkShare,
         typed: &RefCell<Vec<network::NetworkShare>>,
         refresher: &Refresher,
         parent: Option<gtk::Window>,
         status: &StatusHandle,
     ) {
-        let check = match network::connect_check(&mut share) {
+        let check = match network::connect_check(&share) {
             Ok(check) => check,
             Err(e) => {
                 tracing::error!("Failed to connect to {}: {e:#}", share.uri);
@@ -531,13 +531,6 @@ impl Window {
                 return;
             }
         };
-        if let network::Connect::NameTaken(other) = check {
-            status.set_error(&format!(
-                "Cannot connect to {}: {other} already uses the name \"{}\"",
-                share.uri, share.display_name
-            ));
-            return;
-        }
 
         typed.borrow_mut().push(share.clone());
         let key = share.busy_key();

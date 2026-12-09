@@ -35,7 +35,7 @@ mod share_name;
 
 use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
-use share_name::slugify;
+use share_name::{slugify, source_using_slug};
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
@@ -67,6 +67,10 @@ const FSTAB_PATH: &str = "/etc/fstab";
 /// Locked while rewriting fstab. fstab itself cannot be the lock, because each
 /// rewrite replaces it with a new file. `/run` is writable by root only.
 const FSTAB_LOCK_PATH: &str = "/run/drivedock-fstab.lock";
+/// Held for a whole request, so that two requests cannot both find a slug free and then
+/// share its mount point, credentials file or fstab tag. Not the fstab lock, which each
+/// fstab rewrite takes inside it.
+const OPERATION_LOCK_PATH: &str = "/run/drivedock-operation.lock";
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -108,6 +112,16 @@ fn run() -> Result<(), String> {
         return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
+    let _operation = lock_exclusive(Path::new(OPERATION_LOCK_PATH))?;
+
+    if matches!(subcommand.as_str(), "mount" | "persist") {
+        let fstab = match fs::read_to_string(FSTAB_PATH) {
+            Ok(fstab) => fstab,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("failed to read {FSTAB_PATH}: {e}")),
+        };
+        check_slug_free(&request, &slug, &proc_mounts()?, &fstab)?;
+    }
 
     match subcommand.as_str() {
         "mount" => cmd_mount(&request, &slug),
@@ -355,12 +369,13 @@ fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), Strin
 /// Holding an exclusive `flock` on `lock_path`, read `path`, run `transform` over
 /// its contents, and replace it atomically (temp file + `rename()`). The temp file
 /// and then the directory are synced, so a crash leaves the old or the new file.
-fn rewrite_locked(
-    path: &Path,
-    lock_path: &Path,
-    transform: impl FnOnce(&str) -> String,
-) -> Result<(), String> {
-    let shown = path.display();
+/// How long to wait for a lock before giving up, so that one stalled mount cannot hold
+/// up every later request for good.
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Take an exclusive `flock` on `lock_path`, held until the returned file is dropped.
+/// Fails if another request holds it for longer than `LOCK_TIMEOUT`.
+fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -368,16 +383,34 @@ fn rewrite_locked(
         .open(lock_path)
         .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
 
-    // SAFETY: the fd is valid and owned by `lock` for the duration of this call;
-    // `flock` operates only on that fd.
-    let lock_result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
-    if lock_result != 0 {
-        return Err(format!(
-            "failed to lock {}: {}",
-            lock_path.display(),
-            std::io::Error::last_os_error()
-        ));
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: the fd is valid and owned by `lock` for the duration of this call;
+        // `flock` operates only on that fd.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(format!("failed to lock {}: {error}", lock_path.display()));
+        }
+        if start.elapsed() >= LOCK_TIMEOUT {
+            return Err(format!(
+                "another DriveDock operation is still running ({} is locked); try again later",
+                lock_path.display()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+fn rewrite_locked(
+    path: &Path,
+    lock_path: &Path,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<(), String> {
+    let shown = path.display();
+    let _lock = lock_exclusive(lock_path)?;
 
     let contents = read_or_empty(path)?;
     let updated = transform(&contents);
@@ -432,6 +465,29 @@ fn validate_request(request: &Request) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Refuse a request whose slug, mount point or fstab tag another source already uses:
+/// it would replace that share's mount, credentials file or fstab entry.
+fn check_slug_free(
+    request: &Request,
+    slug: &str,
+    proc_mounts: &str,
+    fstab: &str,
+) -> Result<(), String> {
+    // The credentials file and fstab tag are named after the slug, wherever the request
+    // says to mount, so `/mnt/<slug>` counts as well.
+    let default_mount_point = format!("{MOUNT_BASE}/{slug}");
+    let other = [request.mount_point.as_str(), default_mount_point.as_str()]
+        .into_iter()
+        .find_map(|dir| source_using_slug(proc_mounts, fstab, slug, dir, &request.source));
+    match other {
+        Some(other) => Err(format!(
+            "{} is already used by {other}; refusing to share it with {}",
+            request.mount_point, request.source
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Validate that every comma-separated mount option is on the allow-list. Notably
@@ -841,6 +897,24 @@ mod tests {
             password: None,
             domain: None,
         }
+    }
+
+    #[test]
+    fn test_check_slug_free_refuses_another_sources_name() {
+        let request = cifs_request();
+        let check = |mounts, fstab| check_slug_free(&request, "media", mounts, fstab);
+        assert!(check("//other/media /mnt/media cifs rw 0 0\n", "").is_err());
+        let tagged = "//other/media /mnt/x cifs _netdev 0 0  # drivedock:media\n";
+        assert!(check("", tagged).is_err());
+        // Mounted elsewhere than the request says, under the slug's own directory.
+        let mut elsewhere = cifs_request();
+        elsewhere.mount_point = "/mnt/other".to_string();
+        let mounted = "//other/media /mnt/media cifs rw 0 0\n";
+        assert!(check_slug_free(&elsewhere, "media", mounted, "").is_err());
+        assert_eq!(check("//fileserver/media /mnt/media cifs rw 0 0\n", ""), Ok(()));
+        let prefix = "//other/media /mnt/media2 cifs _netdev 0 0  # drivedock:media2\n";
+        assert_eq!(check("", prefix), Ok(()), "prefix of another slug");
+        assert_eq!(check("", "//other/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n"), Ok(()));
     }
 
     #[test]
