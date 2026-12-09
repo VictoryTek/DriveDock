@@ -41,7 +41,9 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::
         bail!("Device is a critical system mount and cannot be unmounted");
     }
 
-    let (udisks, object) = block_object(drive).await?;
+    let (udisks, object) = block_object(drive)
+        .await
+        .map_err(|e| anyhow!("Unmount failed: {e}"))?;
 
     udisks.unmount(&object).await.map_err(|e| {
         let msg = e.to_string();
