@@ -41,7 +41,7 @@ mod tests {
         assert_eq!(slug, slugify("Фото"), "stable");
         assert_ne!(slug, slugify("Музыка"), "distinct");
         assert_eq!(slugify(&slug), slug, "idempotent");
-        assert_eq!(slugify("!!!"), slugify("!!!"));
+        assert!(slugify("!!!").starts_with("share-"));
         assert_eq!(slugify(""), "");
     }
 }
