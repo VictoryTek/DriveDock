@@ -64,7 +64,8 @@ impl NetworkShare {
 /// is populated by the `gvfsd-network` backend (itself doing the Avahi/SMB-browsing/
 /// WS-Discovery work DriveDock does not reimplement), and add the `typed` shares it did
 /// not find. Each share's `mount_point` is then found against a live `/proc/mounts`
-/// snapshot, and its `persisted` flag against `/etc/fstab`.
+/// snapshot, and its `persisted` flag against `/etc/fstab`. Network mounts directly under
+/// `/mnt/` that no share accounts for are listed too, so they can be undocked.
 pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkShare>> {
     let mut shares: Vec<NetworkShare> = match enumerate_network_root().await {
         Ok(discovered) => discovered,
@@ -84,12 +85,9 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
         for share in &mut shares {
             share.mount_point = network_mount_point(&proc_mounts, &share.uri);
         }
+        add_unlisted_mounts(&mut shares, &proc_mounts);
     } else {
         tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
-    }
-
-    if let Ok(proc_mounts) = read_proc_mounts() {
-        add_unlisted_mounts(&mut shares, &proc_mounts);
     }
 
     for share in &mut shares {
@@ -114,7 +112,7 @@ fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
 /// that discovery misses can still be opened and undocked.
 fn add_unlisted_mounts(shares: &mut Vec<NetworkShare>, proc_mounts: &str) {
     for (source, dir) in network_mounts(proc_mounts) {
-        if !dir.starts_with("/mnt/") {
+        if !is_helper_mount_point(&dir) {
             continue;
         }
         let Some(uri) = uri_from_mount_source(&source) else {
@@ -135,6 +133,16 @@ fn add_unlisted_mounts(shares: &mut Vec<NetworkShare>, proc_mounts: &str) {
             persisted: false,
         });
     }
+}
+
+/// Whether the helper would accept `dir` for an undock: a direct child of `/mnt` named
+/// with letters, digits, `.`, `_` or `-` only (and no `..`).
+fn is_helper_mount_point(dir: &str) -> bool {
+    dir.strip_prefix("/mnt/").is_some_and(|name| {
+        !name.is_empty()
+            && !name.contains("..")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
 }
 
 /// The inverse of `mount_source_from_uri`: `//host/share` becomes `smb://host/share`,
@@ -388,6 +396,8 @@ mod tests {
              //nas/My\\040Share /mnt/again cifs rw 0 0\n\
              nas:/export/films /mnt/films nfs4 rw 0 0\n\
              //nas/elsewhere /srv/elsewhere cifs rw 0 0\n\
+             //nas/nested /mnt/nas/nested cifs rw 0 0\n\
+             //nas/spaced /mnt/My\\040Dir cifs rw 0 0\n\
              /dev/sda1 /mnt/disk ext4 rw 0 0\n";
         add_unlisted_mounts(&mut shares, proc_mounts);
         let listed: Vec<_> = shares
