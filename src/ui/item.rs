@@ -2,10 +2,10 @@
 //! is described, and how each action on it is carried out.
 
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::dock;
-use crate::network::{self, NetworkShare};
+use crate::network::{self, Credentials, NetworkShare};
 use crate::system::{self, MountedDrive};
 use crate::udisks::Udisks;
 
@@ -24,7 +24,8 @@ pub enum State {
     System(PathBuf),
 }
 
-/// How an operation ended: the status message, or `None` if the user cancelled it.
+/// How an operation ended: the status message, or `None` if it was not carried out
+/// and there is nothing to report, as when the user cancels it.
 pub type Outcome = Option<Result<String, String>>;
 
 impl Item {
@@ -128,10 +129,7 @@ impl Item {
         let (target, result) = match self {
             Item::Drive(drive) => {
                 let result = async {
-                    let udisks = Udisks::new().await?;
-                    let object = udisks
-                        .find_block_object(&drive.device, drive.uuid.as_deref())
-                        .await?;
+                    let (udisks, object) = block_object(drive).await?;
                     let dir = udisks.mount(&object).await?;
                     anyhow::Ok(format!("Docked {} at {dir}", drive.device))
                 }
@@ -139,9 +137,7 @@ impl Item {
                 (&drive.device, result)
             }
             Item::Share(share) => {
-                let needed = share.protocol == "SMB";
-                let ask = network::collect_credentials(parent);
-                let creds = network::credentials_for(needed, ask).await.ok()?;
+                let creds = credentials(share, true, parent).await?;
                 let result = network::mount_share(share, creds)
                     .await
                     .map(|()| format!("Docked {}", share.uri));
@@ -157,13 +153,12 @@ impl Item {
         }))
     }
 
-    /// Unmount it.
-    pub async fn undock(&self) -> Result<String, String> {
+    /// Unmount it from `dir`, where `State::Docked` says it is.
+    pub async fn undock(&self, dir: &Path) -> Result<String, String> {
         let status = format_args!("Failed to undock {}", self.noun());
         match self {
             Item::Drive(drive) => {
-                let dir = drive.mount_point.clone().unwrap_or_default();
-                system::unmount_drive(&dir, &drive.device, drive.uuid.as_deref())
+                system::unmount_drive(dir, &drive.device, drive.uuid.as_deref())
                     .await
                     .map(|()| format!("Undocked {}", dir.display()))
                     .map_err(|e| {
@@ -185,10 +180,7 @@ impl Item {
                 // The fstab entry needs a mount point.
                 let dir = drive.mount_point.as_ref()?;
                 async {
-                    let udisks = Udisks::new().await?;
-                    let object = udisks
-                        .find_block_object(&drive.device, drive.uuid.as_deref())
-                        .await?;
+                    let (udisks, object) = block_object(drive).await?;
                     dock::set_permanent_dock(
                         &udisks,
                         &object,
@@ -202,9 +194,7 @@ impl Item {
                 .await
             }
             Item::Share(share) => {
-                let needed = enable && share.protocol == "SMB";
-                let ask = network::collect_credentials(parent);
-                let creds = network::credentials_for(needed, ask).await.ok()?;
+                let creds = credentials(share, enable, parent).await?;
                 network::set_persistent(share, creds, enable).await
             }
         };
@@ -218,17 +208,39 @@ impl Item {
     }
 }
 
+/// The UDisks2 object of `drive`, and the connection it was found on.
+async fn block_object(drive: &MountedDrive) -> anyhow::Result<(Udisks, udisks2::Object)> {
+    let udisks = Udisks::new().await?;
+    let object = udisks
+        .find_block_object(&drive.device, drive.uuid.as_deref())
+        .await?;
+    Ok((udisks, object))
+}
+
+/// The credentials to mount or persist `share` with: asked for, over `parent`, only
+/// when the share is SMB and `wanted`. `None` if the user cancels.
+async fn credentials(
+    share: &NetworkShare,
+    wanted: bool,
+    parent: Option<&gtk::Window>,
+) -> Option<Option<Credentials>> {
+    let needed = wanted && share.protocol == "SMB";
+    let ask = network::collect_credentials(parent);
+    network::credentials_for(needed, ask).await.ok()
+}
+
 /// Log a failed operation, and word it for the Status section.
 fn failure(log: impl Display, status: impl Display, error: impl Display) -> String {
     tracing::error!("{log}: {error}");
     format!("{status}: {error}")
 }
 
+/// Drives and shares for tests.
 #[cfg(test)]
-mod tests {
+pub(super) mod fixtures {
     use super::*;
 
-    fn drive(mount_point: Option<&str>, safe: bool) -> Item {
+    pub fn drive(mount_point: Option<&str>, safe: bool) -> Item {
         Item::Drive(MountedDrive {
             device: "/dev/nvme0n1p1".to_string(),
             name: "data".to_string(),
@@ -237,21 +249,26 @@ mod tests {
             fs_type: "ext4".to_string(),
             total_size: Some(100),
             used_space: Some(40),
-            is_mounted: mount_point.is_some(),
             is_safe_to_unmount: safe,
             fstab_dirs: Vec::new(),
         })
     }
 
-    fn share(mount_point: Option<&str>) -> Item {
+    pub fn share(mount_point: Option<&str>, persisted: bool) -> Item {
         Item::Share(NetworkShare {
             display_name: "media".to_string(),
             uri: "smb://fileserver/media".to_string(),
             protocol: "SMB".to_string(),
             mount_point: mount_point.map(PathBuf::from),
-            persisted: true,
+            persisted,
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{drive, share};
+    use super::*;
 
     #[test]
     fn test_state_says_what_can_be_done_with_the_mount() {
@@ -259,8 +276,8 @@ mod tests {
         assert_eq!(drive(None, false).state(), State::Undocked);
         assert_eq!(drive(Some("/mnt/data"), true).state(), State::Docked(data.clone()));
         assert_eq!(drive(Some("/"), false).state(), State::System("/".into()));
-        assert_eq!(share(None).state(), State::Undocked);
-        assert_eq!(share(Some("/mnt/data")).state(), State::Docked(data));
+        assert_eq!(share(None, false).state(), State::Undocked);
+        assert_eq!(share(Some("/mnt/data"), false).state(), State::Docked(data));
     }
 
     #[test]
@@ -276,7 +293,7 @@ mod tests {
         assert!(!mounted.is_permanent() && mounted.can_toggle_permanent());
         assert!(!drive(None, false).can_toggle_permanent());
 
-        let media = share(None);
+        let media = share(None, true);
         assert_eq!(media.title(), "media");
         assert_eq!(media.subtitle(), "smb://fileserver/media");
         assert_eq!(media.icon(), "folder-remote-symbolic");

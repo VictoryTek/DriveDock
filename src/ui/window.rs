@@ -395,16 +395,17 @@ impl Window {
         }
 
         match state {
-            State::Docked(_) => {
+            State::Docked(dir) => {
                 let tooltip = format!("Undock (unmount) {}", item.noun());
                 let button = Self::action_button("media-eject-symbolic", &tooltip);
                 button.connect_clicked(move |button| {
                     let item = item.clone();
+                    let dir = dir.clone();
                     let status = status.clone();
                     let busy = claim_row(button, &refresher, &item.key());
                     glib::spawn_future_local(async move {
                         let _busy = busy;
-                        status.report(item.undock().await);
+                        status.report(item.undock(&dir).await);
                     });
                 });
                 row.add_suffix(&button);
@@ -569,6 +570,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::item::fixtures::{drive, share};
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
@@ -631,48 +633,27 @@ mod tests {
                 icon: gtk::Image::new(),
                 label: gtk::Label::new(None),
             };
-            let drive = |mount_point: Option<&str>, safe| system::MountedDrive {
-                device: "/dev/sda1".to_string(),
-                name: "data".to_string(),
-                uuid: None,
-                mount_point: mount_point.map(Into::into),
-                fs_type: "ext4".to_string(),
-                total_size: None,
-                used_space: None,
-                is_mounted: mount_point.is_some(),
-                is_safe_to_unmount: safe,
-                fstab_dirs: Vec::new(),
-            };
-            let share = |mount_point: Option<&str>, persisted| network::NetworkShare {
-                display_name: "media".to_string(),
-                uri: "smb://fileserver/media".to_string(),
-                protocol: "SMB".to_string(),
-                mount_point: mount_point.map(Into::into),
-                persisted,
-            };
             let row = |item| offered(&Window::create_row(item, refresher.clone(), status.clone()));
-            let drive_row = |drive| row(Item::Drive(drive));
-            let share_row = |share| row(Item::Share(share));
             let tooltips = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
             assert_eq!(
-                drive_row(drive(None, false)),
+                row(drive(None, false)),
                 (tooltips(&[BOX, "Dock (mount) drive"]), (false, false))
             );
             assert_eq!(
-                drive_row(drive(Some("/mnt/data"), true)),
+                row(drive(Some("/mnt/data"), true)),
                 (tooltips(&[BOX, OPEN, "Undock (unmount) drive"]), (false, true))
             );
             assert_eq!(
-                drive_row(drive(Some("/"), false)),
+                row(drive(Some("/"), false)),
                 (tooltips(&[BOX, OPEN, "System drive - cannot undock"]), (false, false))
             );
             assert_eq!(
-                share_row(share(None, true)),
+                row(share(None, true)),
                 (tooltips(&[BOX, "Dock (mount) share"]), (true, true))
             );
             assert_eq!(
-                share_row(share(Some("/mnt/media"), false)),
+                row(share(Some("/mnt/media"), false)),
                 (tooltips(&[BOX, OPEN, "Undock (unmount) share"]), (false, true))
             );
         });

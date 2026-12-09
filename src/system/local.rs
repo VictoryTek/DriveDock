@@ -30,9 +30,6 @@ pub struct MountedDrive {
     /// Used space in bytes (if available).
     pub used_space: Option<u64>,
 
-    /// Whether this drive is currently mounted.
-    pub is_mounted: bool,
-
     /// Whether this drive is safe to unmount (not a system-critical mount point).
     pub is_safe_to_unmount: bool,
 
@@ -102,7 +99,6 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
             fs_type: String::new(),
             total_size: None,
             used_space: None,
-            is_mounted: false,
             is_safe_to_unmount: false,
             fstab_dirs: Vec::new(),
         };
@@ -115,7 +111,6 @@ pub async fn list_local_drives() -> Result<Vec<MountedDrive>> {
                 drive.total_size = total;
                 drive.used_space = used;
                 drive.is_safe_to_unmount = !is_critical_mount(&path);
-                drive.is_mounted = true;
                 drive.mount_point = Some(path);
             }
         }
@@ -232,7 +227,6 @@ mod tests {
             fs_type: "vfat".to_string(),
             total_size: None,
             used_space: None,
-            is_mounted: true,
             is_safe_to_unmount: true,
             fstab_dirs: vec![PathBuf::from("/mnt/data")],
         };
