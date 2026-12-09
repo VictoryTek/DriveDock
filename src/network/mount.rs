@@ -305,7 +305,7 @@ pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
 /// automatically at boot without any DriveDock-side re-mount machinery, and so are
 /// `nosuid,nodev`. On NixOS,
 /// also returns the `fileSystems` config-snippet guidance (mirroring
-/// `dock::set_permanent_dock` for local drives), since `/etc/fstab` is regenerated
+/// `system::set_permanent` for local drives), since `/etc/fstab` is regenerated
 /// wholesale on every `nixos-rebuild`.
 pub async fn set_persistent(
     share: &NetworkShare,

@@ -92,14 +92,15 @@ src/
 ├── system/
 │   ├── mod.rs
 │   ├── local.rs      # Local drive enumeration via gio::VolumeMonitor
-│   └── unmount.rs    # Unmount via UDisks2 (crate::udisks), critical-mount safety checks
+│   └── mount.rs      # Local drive mount/unmount/persist via UDisks2 (crate::udisks),
+│                     # critical-mount safety checks
 ├── network/
 │   ├── mod.rs
 │   ├── discover.rs    # Network share discovery via GIO/GVfs (network:/// browsing)
 │   └── mount.rs        # Network share mount/unmount/persist - builds a JSON request
 │                        # and spawns `pkexec drivedock-mount-helper` (see below)
 ├── dock/
-│   ├── mod.rs         # OS detection (NixOS vs. other Linux) + permanent-dock orchestration
+│   ├── mod.rs         # OS detection (NixOS vs. other Linux) + permanent-dock status messages
 │   ├── fstab.rs        # Local drive fstab persistence via UDisks2
 │   └── nixos.rs        # NixOS `fileSystems` config-snippet guidance text (local drives
 │                        # and network shares)
