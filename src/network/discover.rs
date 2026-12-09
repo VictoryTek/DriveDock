@@ -96,13 +96,12 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
     Ok(shares)
 }
 
-/// Add the typed shares. One that is listed already takes that row's place.
+/// Add the typed shares that are not listed already.
 fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
-        match shares.iter_mut().find(|s| mount_source_from_uri(&s.uri) == source) {
-            Some(listed) => *listed = share.clone(),
-            None => shares.push(share.clone()),
+        if !shares.iter().any(|s| mount_source_from_uri(&s.uri) == source) {
+            shares.push(share.clone());
         }
     }
 }
@@ -332,7 +331,7 @@ mod tests {
             ],
         );
         let uris: Vec<&str> = shares.iter().map(|s| s.uri.as_str()).collect();
-        assert_eq!(uris, ["smb://nas/My Share", "nfs://nas/export"]);
+        assert_eq!(uris, ["smb://nas/My%20Share", "nfs://nas/export"]);
     }
 
     #[test]

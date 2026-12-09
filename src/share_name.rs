@@ -26,8 +26,8 @@ pub fn name_hash(name: &str) -> u64 {
 }
 
 /// The source of another share or disk that uses `slug`, if any: one mounted or listed
-/// in fstab at `mount_point`, or an fstab line tagged `# drivedock:<slug>`. Reads
-/// `/proc/mounts` and `/etc/fstab` contents. `source` itself, and systemd's automount
+/// in fstab at `mount_point`, or an fstab line tagged `# drivedock:<slug>`, going by
+/// the given `/proc/mounts` and `/etc/fstab` contents. `source` itself, and systemd's automount
 /// placeholders, do not count.
 pub fn source_using_slug(
     proc_mounts: &str,

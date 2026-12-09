@@ -451,7 +451,13 @@ fn check_slug_free(
     proc_mounts: &str,
     fstab: &str,
 ) -> Result<(), String> {
-    match source_using_slug(proc_mounts, fstab, slug, &request.mount_point, &request.source) {
+    // The credentials file and fstab tag are named after the slug, wherever the request
+    // says to mount, so `/mnt/<slug>` counts as well.
+    let default_mount_point = format!("{MOUNT_BASE}/{slug}");
+    let other = [request.mount_point.as_str(), default_mount_point.as_str()]
+        .into_iter()
+        .find_map(|dir| source_using_slug(proc_mounts, fstab, slug, dir, &request.source));
+    match other {
         Some(other) => Err(format!(
             "{} is already used by {other}; refusing to share it with {}",
             request.mount_point, request.source
@@ -876,7 +882,14 @@ mod tests {
         assert!(check("//other/media /mnt/media cifs rw 0 0\n", "").is_err());
         let tagged = "//other/media /mnt/x cifs _netdev 0 0  # drivedock:media\n";
         assert!(check("", tagged).is_err());
+        // Mounted elsewhere than the request says, under the slug's own directory.
+        let mut elsewhere = cifs_request();
+        elsewhere.mount_point = "/mnt/other".to_string();
+        let mounted = "//other/media /mnt/media cifs rw 0 0\n";
+        assert!(check_slug_free(&elsewhere, "media", mounted, "").is_err());
         assert_eq!(check("//fileserver/media /mnt/media cifs rw 0 0\n", ""), Ok(()));
+        let prefix = "//other/media /mnt/media2 cifs _netdev 0 0  # drivedock:media2\n";
+        assert_eq!(check("", prefix), Ok(()), "prefix of another slug");
         assert_eq!(check("", "//other/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n"), Ok(()));
     }
 
