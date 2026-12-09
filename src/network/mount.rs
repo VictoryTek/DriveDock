@@ -12,12 +12,12 @@ use libadwaita as adw;
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
-use crate::share_name::slugify;
+use crate::share_name::{name_hash, slugify, source_using_slug};
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
@@ -67,17 +67,76 @@ fn require_fs_type(share: &NetworkShare, action: &str) -> Result<&'static str> {
     })
 }
 
-/// Whether `fstab` holds the helper's tagged entry for the share called `share_name`.
-pub(crate) fn is_persisted(fstab: &str, share_name: &str) -> bool {
-    let tag = format!("# drivedock:{}", slugify(share_name));
-    fstab
-        .lines()
-        .map(str::trim)
-        .any(|line| !line.starts_with('#') && line.ends_with(&tag))
+/// The slug of DriveDock's fstab entry for `source`, if it has one.
+fn tagged_slug(fstab: &str, source: &str) -> Option<String> {
+    fstab.lines().map(str::trim).find_map(|line| {
+        let (entry, slug) = line.split_once("# drivedock:")?;
+        let field = entry.split_ascii_whitespace().next()?;
+        (!line.starts_with('#') && field.replace("\\040", " ") == source).then(|| slug.to_string())
+    })
 }
 
-fn mount_point_for(share: &NetworkShare) -> String {
-    format!("/mnt/{}", slugify(&share.display_name))
+/// Whether `fstab` holds the helper's tagged entry for `share`'s source.
+pub(crate) fn is_persisted(fstab: &str, share: &NetworkShare) -> bool {
+    mount_source_from_uri(&share.uri).is_some_and(|source| tagged_slug(fstab, &source).is_some())
+}
+
+/// The host part of a mount source (`//host/share` or `host:/export`).
+fn source_host(source: &str) -> &str {
+    match source.strip_prefix("//") {
+        Some(rest) => rest.split('/').next().unwrap_or_default(),
+        None => source.split_once(":/").map_or("", |(host, _)| host),
+    }
+}
+
+/// The name `share`'s mount point, credentials file and fstab tag are made from. A share
+/// DriveDock has docked already keeps its name: the slug of its fstab entry, or else the
+/// `/mnt` directory it is mounted on. A new one is named after its display name, plus
+/// its host if another source uses that, plus a hash of its source if that is used too.
+fn resolve_slug(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> String {
+    let base = match slugify(&share.display_name) {
+        slug if slug.is_empty() => "share".to_string(),
+        slug => slug,
+    };
+    let Some(source) = mount_source_from_uri(&share.uri) else {
+        return base;
+    };
+    let valid = |name: &String| !name.is_empty() && slugify(name) == *name;
+    let mounted = || {
+        let dir = network_mount_point(proc_mounts, &share.uri)?;
+        Some(dir.strip_prefix("/mnt").ok()?.to_str()?.to_string())
+    };
+    if let Some(slug) = tagged_slug(fstab, &source).into_iter().chain(mounted()).find(valid) {
+        return slug;
+    }
+
+    let free = |slug: &str| {
+        source_using_slug(proc_mounts, fstab, slug, &format!("/mnt/{slug}"), &source).is_none()
+    };
+    let host = slugify(source_host(&source));
+    let with_host = (!host.is_empty()).then(|| format!("{base}-{host}"));
+    std::iter::once(base.clone())
+        .chain(with_host)
+        .find(|slug| free(slug))
+        .unwrap_or_else(|| format!("{base}-{:016x}", name_hash(&source)))
+}
+
+/// `resolve_slug` against the running system.
+fn share_slug(share: &NetworkShare) -> Result<String> {
+    let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
+    Ok(resolve_slug(share, &proc_mounts, &read_fstab()?))
+}
+
+fn read_fstab() -> Result<String> {
+    match std::fs::read_to_string("/etc/fstab") {
+        Ok(fstab) => Ok(fstab),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).context("failed to read /etc/fstab"),
+    }
+}
+
+fn mount_point_for_slug(slug: &str) -> String {
+    format!("/mnt/{slug}")
 }
 
 /// What connecting to a typed share should do.
@@ -85,81 +144,28 @@ fn mount_point_for(share: &NetworkShare) -> String {
 pub enum Connect {
     Dock,
     DockedAt(PathBuf),
-    /// Another source, given here, already uses this share's name. Listing the share
-    /// would let its row replace that one's mount, credentials and fstab entry.
-    NameTaken(String),
 }
 
-/// Rename a typed `share` after DriveDock's fstab entry for its source, or else after
-/// the `/mnt` directory it is mounted on, so that no second mount point, credentials
-/// file or fstab entry is made for it.
-fn adopt_name(share: &mut NetworkShare, proc_mounts: &str, fstab: &str) {
-    let Some(source) = mount_source_from_uri(&share.uri) else {
-        return;
-    };
-    let tagged = fstab.lines().map(str::trim).find_map(|line| {
-        let (entry, slug) = line.split_once("# drivedock:")?;
-        let field = entry.split_ascii_whitespace().next()?;
-        (!line.starts_with('#') && field.replace("\\040", " ") == source).then(|| slug.to_string())
-    });
-    let mounted = || {
-        let dir = network_mount_point(proc_mounts, &share.uri)?;
-        let name = dir.strip_prefix("/mnt").ok()?.to_str()?;
-        (slugify(name) == name && !name.is_empty()).then(|| name.to_string())
-    };
-    if let Some(name) = tagged.or_else(mounted) {
-        share.display_name = name;
-    }
-}
-
-/// Decide from `/proc/mounts` and `/etc/fstab` contents what connecting to `share`
-/// should do.
-fn check_connect(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> Connect {
-    let source = mount_source_from_uri(&share.uri).unwrap_or_default();
-    let mount_point = mount_point_for(share);
-    let tag = format!("# drivedock:{}", slugify(&share.display_name));
-
-    let other = proc_mounts
-        .lines()
-        .chain(fstab.lines())
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let (other, dir, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
-            // Compared as paths: fstab may write `/mnt/name/`.
-            let uses_name = Path::new(dir) == Path::new(&mount_point) || line.ends_with(&tag);
-            (uses_name && fs_type != "autofs").then(|| other.replace("\\040", " "))
-        })
-        .find(|other| *other != source);
-    if let Some(other) = other {
-        return Connect::NameTaken(other);
-    }
-
+/// Decide from `/proc/mounts` contents what connecting to `share` should do.
+fn check_connect(share: &NetworkShare, proc_mounts: &str) -> Connect {
     match network_mount_point(proc_mounts, &share.uri) {
         Some(dir) => Connect::DockedAt(dir),
         None => Connect::Dock,
     }
 }
 
-/// `adopt_name`, then `check_connect`, against the running system.
-pub fn connect_check(share: &mut NetworkShare) -> Result<Connect> {
+/// `check_connect` against the running system.
+pub fn connect_check(share: &NetworkShare) -> Result<Connect> {
     let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
-    let fstab = match std::fs::read_to_string("/etc/fstab") {
-        Ok(fstab) => fstab,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).context("failed to read /etc/fstab"),
-    };
-    adopt_name(share, &proc_mounts, &fstab);
-    Ok(check_connect(share, &proc_mounts, &fstab))
+    Ok(check_connect(share, &proc_mounts))
 }
 
 /// The directory to undock `share` from: where it is mounted, which is not
 /// `/mnt/<slug>` if it was docked under another name.
-fn unmount_point(share: &NetworkShare) -> String {
+fn unmount_point(share: &NetworkShare, slug: &str) -> String {
     match &share.mount_point {
         Some(dir) => dir.display().to_string(),
-        None => mount_point_for(share),
+        None => mount_point_for_slug(slug),
     }
 }
 
@@ -254,12 +260,13 @@ pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Re
     let fs_type = require_fs_type(share, "docked system-wide")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
-    let mount_point = mount_point_for(share);
+    let slug = share_slug(share)?;
+    let mount_point = mount_point_for_slug(&slug);
 
     tracing::info!("Mounting network share {} at {mount_point}", share.uri);
 
     let request = MountRequest {
-        share_name: &share.display_name,
+        share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
@@ -279,12 +286,13 @@ pub async fn unmount_share(share: &NetworkShare) -> Result<()> {
     let fs_type = require_fs_type(share, "undocked")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
-    let mount_point = unmount_point(share);
+    let slug = share_slug(share)?;
+    let mount_point = unmount_point(share, &slug);
 
     tracing::info!("Unmounting network share {} at {mount_point}", share.uri);
 
     let request = MountRequest {
-        share_name: &share.display_name,
+        share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
@@ -315,10 +323,11 @@ pub async fn set_persistent(
     let fs_type = require_fs_type(share, "permanently docked")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
-    let mount_point = mount_point_for(share);
+    let slug = share_slug(share)?;
+    let mount_point = mount_point_for_slug(&slug);
 
     let request = MountRequest {
-        share_name: &share.display_name,
+        share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
@@ -331,7 +340,6 @@ pub async fn set_persistent(
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
     let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
-        let slug = slugify(&share.display_name);
         let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
         dock::nixos::network_config_snippet_message(
             &mount_point,
@@ -519,84 +527,80 @@ mod tests {
         );
     }
 
+    fn share(address: &str) -> NetworkShare {
+        crate::network::share_from_address(address).unwrap()
+    }
+
     #[test]
-    fn test_is_persisted_matches_only_the_share_own_tagged_line() {
+    fn test_is_persisted_matches_the_share_own_tagged_line() {
         let fstab = "UUID=1234 / ext4 defaults 0 1\n\
              //fileserver/media2 /mnt/media2 cifs _netdev 0 0  # drivedock:media2\n\
              #//fileserver/old /mnt/old cifs _netdev 0 0  # drivedock:old\n\
              //fileserver/tv /mnt/tvshows cifs _netdev 0 0  # drivedock:tvshows  \n";
 
-        assert!(is_persisted(fstab, "TV Shows"));
-        assert!(is_persisted(fstab, "media2"));
-        assert!(!is_persisted(fstab, "media"), "prefix of another slug");
-        assert!(!is_persisted(fstab, "old"), "commented-out entry");
-        assert!(!is_persisted(fstab, "music"));
+        assert!(is_persisted(fstab, &share("smb://fileserver/tv")));
+        assert!(is_persisted(fstab, &share("smb://fileserver/media2")));
+        assert!(!is_persisted(fstab, &share("smb://fileserver/media")), "prefix of another slug");
+        assert!(!is_persisted(fstab, &share("smb://fileserver/old")), "commented-out entry");
+        assert!(!is_persisted(fstab, &share("smb://other/tv")), "same name, other server");
     }
 
     #[test]
-    fn test_connecting_leaves_docked_and_clashing_shares_alone() {
-        let share = |address| crate::network::share_from_address(address).unwrap();
-        let proc_mounts = "//nas1/media /mnt/media cifs rw 0 0\n\
-             //nas1/tv /srv/tv cifs rw 0 0\n";
-        let fstab = "//nas1/My\\040Music /mnt/mymusic cifs _netdev 0 0  # drivedock:mymusic\n";
-        let check = |address| check_connect(&share(address), proc_mounts, fstab);
+    fn test_connecting_leaves_docked_shares_alone() {
+        let proc_mounts = "//nas1/media /mnt/media cifs rw 0 0\n//nas1/tv /srv/tv cifs rw 0 0\n";
+        let check = |address| check_connect(&share(address), proc_mounts);
 
         assert_eq!(check("smb://nas1/media"), Connect::DockedAt("/mnt/media".into()));
         assert_eq!(check("smb://nas1/tv"), Connect::DockedAt("/srv/tv".into()));
-        assert_eq!(check("smb://nas2/media"), Connect::NameTaken("//nas1/media".into()));
-        assert_eq!(check("smb://nas2/My Music"), Connect::NameTaken("//nas1/My Music".into()));
-        assert_eq!(check("smb://nas1/My Music"), Connect::Dock);
-        assert_eq!(check("smb://nas2/films"), Connect::Dock);
+        assert_eq!(check("smb://nas2/media"), Connect::Dock);
     }
 
     #[test]
-    fn test_connecting_sees_every_use_of_the_mount_point() {
-        let share = crate::network::share_from_address("smb://nas/media").unwrap();
-        let taken = |source: &str| Connect::NameTaken(source.into());
-        let local = "/dev/sdb1 /mnt/media ext4 rw 0 0\n";
-        assert_eq!(check_connect(&share, local, ""), taken("/dev/sdb1"));
-        let untagged = "UUID=12 /mnt/media/ ext4 defaults 0 2\n";
-        assert_eq!(check_connect(&share, "", untagged), taken("UUID=12"));
-        // systemd's automount placeholder; the share's own fstab line is what counts.
-        let automount = "systemd-1 /mnt/media autofs rw 0 0\n";
-        let own = "//nas/media /mnt/media cifs x-systemd.automount 0 0\n";
-        assert_eq!(check_connect(&share, automount, own), Connect::Dock);
+    fn test_same_named_shares_get_different_slugs() {
+        let proc_mounts = "//nas1/media /mnt/media cifs rw 0 0\n";
+        let fstab = "//nas1/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n";
+        let slug = |address, proc_mounts, fstab| resolve_slug(&share(address), proc_mounts, fstab);
+
+        assert_eq!(slug("smb://nas2/films", "", ""), "films");
+        assert_eq!(slug("smb://nas2/media", proc_mounts, fstab), "media-nas2");
+        assert_eq!(slug("smb://nas2/tv", "", fstab), "tv-nas2", "fstab tag");
+        assert_eq!(slug("nfs://nas2/export/media", proc_mounts, ""), "media-nas2");
+        // The host's slug is taken too.
+        let both = "//nas1/media /mnt/media cifs rw 0 0\n//x/y /mnt/media-nas2 cifs rw 0 0\n";
+        let hashed = slug("smb://nas2/media", both, "");
+        assert!(hashed.starts_with("media-") && hashed.len() == "media-".len() + 16, "{hashed}");
+        assert_eq!(hashed, slug("smb://nas2/media", both, ""), "stable");
+        // A local disk uses the name as well.
+        assert_eq!(slug("smb://nas/media", "/dev/sdb1 /mnt/media ext4 rw 0 0\n", ""), "media-nas");
+        // No ASCII name at all.
+        assert!(slug("smb://nas/!!!", "", "").starts_with("share-"));
     }
 
     #[test]
-    fn test_connecting_reuses_the_name_a_share_already_has() {
-        let name = |proc_mounts, fstab| {
-            let mut share = crate::network::share_from_address("smb://nas/My Share").unwrap();
-            adopt_name(&mut share, proc_mounts, fstab);
-            share.display_name
-        };
+    fn test_a_docked_share_keeps_its_slug() {
         let fstab = "//nas/My\\040Share /mnt/backups cifs _netdev 0 0  # drivedock:backups\n";
         let mounted = "//nas/My\\040Share /mnt/team cifs rw 0 0\n";
-        assert_eq!(name("", fstab), "backups");
-        assert_eq!(name(mounted, fstab), "backups");
-        assert_eq!(name(mounted, ""), "team");
+        let slug = |proc_mounts, fstab| resolve_slug(&share("smb://nas/My Share"), proc_mounts, fstab);
+        assert_eq!(slug("", fstab), "backups");
+        assert_eq!(slug(mounted, fstab), "backups");
+        assert_eq!(slug(mounted, ""), "team");
         // Not a place DriveDock can name, and another share's entry.
-        assert_eq!(name("//nas/My\\040Share /srv/team cifs rw 0 0\n", ""), "My Share");
-        assert_eq!(name("", "//nas/other /mnt/x cifs _netdev 0 0  # drivedock:x\n"), "My Share");
+        assert_eq!(slug("//nas/My\\040Share /srv/team cifs rw 0 0\n", ""), "myshare");
+        assert_eq!(slug("", "//nas/other /mnt/x cifs _netdev 0 0  # drivedock:x\n"), "myshare");
     }
 
     #[test]
     fn test_undock_targets_where_the_share_is_mounted() {
-        let mut share = crate::network::share_from_address("smb://nas/media").unwrap();
-        assert_eq!(unmount_point(&share), "/mnt/media");
+        let mut share = share("smb://nas/media");
+        assert_eq!(unmount_point(&share, "media-nas"), "/mnt/media-nas");
         share.mount_point = Some("/mnt/mediaonnas".into());
-        assert_eq!(unmount_point(&share), "/mnt/mediaonnas");
+        assert_eq!(unmount_point(&share, "media-nas"), "/mnt/mediaonnas");
     }
 
     #[test]
-    fn test_mount_point_for() {
-        let share = NetworkShare {
-            display_name: "Media Fileserver".to_string(),
-            uri: "smb://fileserver/media".to_string(),
-            protocol: "SMB".to_string(),
-            mount_point: None,
-            persisted: false,
-        };
-        assert_eq!(mount_point_for(&share), "/mnt/mediafileserver");
+    fn test_source_host() {
+        assert_eq!(source_host("//nas.local/media"), "nas.local");
+        assert_eq!(source_host("nas:/export/a"), "nas");
+        assert_eq!(source_host("[fe80::1]:/srv"), "[fe80::1]");
     }
 }

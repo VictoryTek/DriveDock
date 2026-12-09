@@ -35,7 +35,7 @@ mod share_name;
 
 use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
-use share_name::slugify;
+use share_name::{slugify, source_using_slug};
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
@@ -108,6 +108,15 @@ fn run() -> Result<(), String> {
         return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
+
+    if matches!(subcommand.as_str(), "mount" | "persist") {
+        let fstab = match fs::read_to_string(FSTAB_PATH) {
+            Ok(fstab) => fstab,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("failed to read {FSTAB_PATH}: {e}")),
+        };
+        check_slug_free(&request, &slug, &proc_mounts()?, &fstab)?;
+    }
 
     match subcommand.as_str() {
         "mount" => cmd_mount(&request, &slug),
@@ -432,6 +441,23 @@ fn validate_request(request: &Request) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Refuse a request whose slug, mount point or fstab tag another source already uses:
+/// it would replace that share's mount, credentials file or fstab entry.
+fn check_slug_free(
+    request: &Request,
+    slug: &str,
+    proc_mounts: &str,
+    fstab: &str,
+) -> Result<(), String> {
+    match source_using_slug(proc_mounts, fstab, slug, &request.mount_point, &request.source) {
+        Some(other) => Err(format!(
+            "{} is already used by {other}; refusing to share it with {}",
+            request.mount_point, request.source
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Validate that every comma-separated mount option is on the allow-list. Notably
@@ -841,6 +867,17 @@ mod tests {
             password: None,
             domain: None,
         }
+    }
+
+    #[test]
+    fn test_check_slug_free_refuses_another_sources_name() {
+        let request = cifs_request();
+        let check = |mounts, fstab| check_slug_free(&request, "media", mounts, fstab);
+        assert!(check("//other/media /mnt/media cifs rw 0 0\n", "").is_err());
+        let tagged = "//other/media /mnt/x cifs _netdev 0 0  # drivedock:media\n";
+        assert!(check("", tagged).is_err());
+        assert_eq!(check("//fileserver/media /mnt/media cifs rw 0 0\n", ""), Ok(()));
+        assert_eq!(check("", "//other/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n"), Ok(()));
     }
 
     #[test]
