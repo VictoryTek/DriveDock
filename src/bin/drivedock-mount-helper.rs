@@ -105,7 +105,7 @@ fn run() -> Result<(), String> {
 
     let slug = slugify(&request.share_name);
     if slug.is_empty() {
-        return Err("share_name does not contain any valid slug characters".to_string());
+        return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
 
