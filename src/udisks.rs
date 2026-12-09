@@ -180,6 +180,12 @@ impl Udisks {
             .collect())
     }
 
+    /// Best-effort lookup of the filesystem label (not the display name) of a block device.
+    pub async fn label_for(&self, object: &Object) -> Option<String> {
+        let block = object.block().await.ok()?;
+        block.id_label().await.ok().filter(|l| !l.is_empty())
+    }
+
     /// Best-effort lookup of the filesystem UUID for a block device, used to build the
     /// NixOS `fileSystems` config snippet.
     pub async fn uuid_for(&self, object: &Object) -> Option<String> {
