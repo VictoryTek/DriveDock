@@ -820,14 +820,34 @@ mod tests {
         });
     }
 
-    fn offers_open_in_files(widget: &gtk::Widget) -> bool {
-        widget.tooltip_text().as_deref() == Some("Open in Files")
-            || std::iter::successors(widget.first_child(), |child| child.next_sibling())
-                .any(|child| offers_open_in_files(&child))
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut all = vec![widget.clone()];
+        for child in std::iter::successors(widget.first_child(), |child| child.next_sibling()) {
+            all.extend(descendants(&child));
+        }
+        all
+    }
+
+    /// What a row offers: its action tooltips, and the "permanently dock" box's
+    /// (ticked, enabled).
+    fn offered(row: &adw::ActionRow) -> (Vec<String>, (bool, bool)) {
+        let widgets = descendants(row.upcast_ref());
+        let check = widgets
+            .iter()
+            .find_map(|widget| widget.downcast_ref::<gtk::CheckButton>())
+            .expect("a permanently dock box");
+        let tooltips = widgets
+            .iter()
+            .filter_map(|widget| widget.tooltip_text())
+            .map(|text| text.to_string())
+            .collect();
+        (tooltips, (check.is_active(), check.is_sensitive()))
     }
 
     #[test]
-    fn test_only_mounted_rows_offer_open_in_files() {
+    fn test_rows_offer_the_actions_their_state_allows() {
+        const BOX: &str = "Permanently dock (mount automatically at boot)";
+        const OPEN: &str = "Open in Files";
         crate::ui::gtk_test(|| {
             adw::init().unwrap();
             let refresher = Refresher::new(REFRESH_DELAY, |_| async {});
@@ -835,38 +855,53 @@ mod tests {
                 icon: gtk::Image::new(),
                 label: gtk::Label::new(None),
             };
+            let drive = |mount_point: Option<&str>, safe| system::MountedDrive {
+                device: "/dev/sda1".to_string(),
+                name: "data".to_string(),
+                uuid: None,
+                mount_point: mount_point.map(Into::into),
+                fs_type: "ext4".to_string(),
+                total_size: None,
+                used_space: None,
+                is_mounted: mount_point.is_some(),
+                is_safe_to_unmount: safe,
+                fstab_dirs: Vec::new(),
+            };
+            let share = |mount_point: Option<&str>, persisted| network::NetworkShare {
+                display_name: "media".to_string(),
+                uri: "smb://fileserver/media".to_string(),
+                protocol: "SMB".to_string(),
+                mount_point: mount_point.map(Into::into),
+                persisted,
+            };
+            let drive_row = |drive| {
+                offered(&Window::create_local_drive_row(&drive, refresher.clone(), status.clone()))
+            };
+            let share_row = |share| {
+                offered(&Window::create_network_share_row(&share, refresher.clone(), status.clone()))
+            };
+            let tooltips = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
-            for mount_point in [None, Some("/"), Some("/mnt/data")] {
-                let mount_point = mount_point.map(std::path::PathBuf::from);
-                let mounted = mount_point.is_some();
-                let drive = system::MountedDrive {
-                    device: "/dev/sda1".to_string(),
-                    name: "data".to_string(),
-                    uuid: None,
-                    mount_point: mount_point.clone(),
-                    fs_type: "ext4".to_string(),
-                    total_size: None,
-                    used_space: None,
-                    is_mounted: mounted,
-                    is_safe_to_unmount: mount_point.as_deref()
-                        == Some(std::path::Path::new("/mnt/data")),
-                    fstab_dirs: Vec::new(),
-                };
-                let share = network::NetworkShare {
-                    display_name: "media".to_string(),
-                    uri: "smb://fileserver/media".to_string(),
-                    protocol: "SMB".to_string(),
-                    mount_point: mount_point.clone(),
-                    persisted: false,
-                };
-                let rows = [
-                    Window::create_local_drive_row(&drive, refresher.clone(), status.clone()),
-                    Window::create_network_share_row(&share, refresher.clone(), status.clone()),
-                ];
-                for row in rows {
-                    assert_eq!(offers_open_in_files(row.upcast_ref()), mounted, "{mount_point:?}");
-                }
-            }
+            assert_eq!(
+                drive_row(drive(None, false)),
+                (tooltips(&[BOX, "Dock (mount) drive"]), (false, false))
+            );
+            assert_eq!(
+                drive_row(drive(Some("/mnt/data"), true)),
+                (tooltips(&[BOX, OPEN, "Undock (unmount) drive"]), (false, true))
+            );
+            assert_eq!(
+                drive_row(drive(Some("/"), false)),
+                (tooltips(&[BOX, OPEN, "System drive - cannot undock"]), (false, false))
+            );
+            assert_eq!(
+                share_row(share(None, true)),
+                (tooltips(&[BOX, "Dock (mount) share"]), (true, true))
+            );
+            assert_eq!(
+                share_row(share(Some("/mnt/media"), false)),
+                (tooltips(&[BOX, OPEN, "Undock (unmount) share"]), (false, true))
+            );
         });
     }
 }
