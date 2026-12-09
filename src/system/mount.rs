@@ -67,10 +67,18 @@ const PERMANENT_OPTIONS: &str = "defaults,nofail";
 
 /// The stable mount point for a permanently docked `drive`: `/mnt/<label>`, or
 /// `/mnt/<uuid>` when the label is empty or has no ASCII letters or digits. If
-/// `mounts` (`/etc/fstab` and `/proc/mounts` text) already uses that directory, the UUID is appended, so two drives with one label do not
+/// `mounts` (`/etc/fstab` and `/proc/mounts` text) already uses that directory, or
+/// it holds files (a mount would hide them), unless it is `own_dir`, where the drive
+/// is mounted now, the UUID is appended, so two drives with one label do not
 /// share a mount point. The session path (`/run/media/<user>/..`) only exists while
 /// a user is logged in. `None` if there is neither a label nor a UUID.
-fn permanent_mount_point(label: &str, uuid: &str, mounts: &str) -> Option<String> {
+fn permanent_mount_point(
+    label: &str,
+    uuid: &str,
+    mounts: &str,
+    own_dir: Option<&Path>,
+    has_files: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
     let uuid = slugify(uuid);
     let label: String = label
         .chars()
@@ -83,7 +91,12 @@ fn permanent_mount_point(label: &str, uuid: &str, mounts: &str) -> Option<String
     }
     let taken = |slug: &str| {
         let dir = format!("/mnt/{slug}");
-        mounts
+        // The drive's own current mount (e.g. from its removed entry) is not a clash.
+        if own_dir == Some(Path::new(&dir)) {
+            return false;
+        }
+        has_files(Path::new(&dir))
+            || mounts
             .lines()
             .map(str::trim)
             .filter(|l| !l.starts_with('#'))
@@ -117,7 +130,13 @@ pub async fn set_permanent(
         mounts.push_str(&crate::mount_table::read_proc_mounts().unwrap_or_default());
         let label = udisks.label_for(&object).await.unwrap_or_default();
         let uuid = udisks.uuid_for(&object).await.or_else(|| drive.uuid.clone());
-        permanent_mount_point(&label, uuid.as_deref().unwrap_or_default(), &mounts)
+        permanent_mount_point(
+            &label,
+            uuid.as_deref().unwrap_or_default(),
+            &mounts,
+            Some(mount_point),
+            &|dir| std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        )
             .ok_or_else(|| anyhow!("{} has no name or UUID to mount it by", drive.device))?
     } else {
         // The entry written when enabling, not the session path it is mounted at.
@@ -153,7 +172,7 @@ mod tests {
     #[test]
     fn test_permanent_mount_point_is_stable_not_session_path() {
         assert_eq!(
-            permanent_mount_point("My Disk", "AB-12", "").as_deref(),
+            permanent_mount_point("My Disk", "AB-12", "", None, &|_| false).as_deref(),
             Some("/mnt/mydisk")
         );
     }
@@ -162,18 +181,37 @@ mod tests {
     fn test_permanent_mount_point_falls_back_to_uuid() {
         for name in ["", "Фото"] {
             assert_eq!(
-                permanent_mount_point(name, "AB-12", "").as_deref(),
+                permanent_mount_point(name, "AB-12", "", None, &|_| false).as_deref(),
                 Some("/mnt/ab-12")
             );
         }
-        assert_eq!(permanent_mount_point("", "", ""), None);
+        assert_eq!(permanent_mount_point("", "", "", None, &|_| false), None);
     }
 
     #[test]
     fn test_permanent_mount_point_avoids_a_taken_directory() {
         let fstab = "UUID=1 /mnt/mydisk ext4 defaults,nofail 0 2\n";
         assert_eq!(
-            permanent_mount_point("My Disk", "AB-12", fstab).as_deref(),
+            permanent_mount_point("My Disk", "AB-12", fstab, None, &|_| false).as_deref(),
+            Some("/mnt/mydisk-ab-12")
+        );
+    }
+
+    #[test]
+    fn test_permanent_mount_point_keeps_the_drives_own_directory() {
+        let mounts = "/dev/sdb1 /mnt/mydisk ext4 rw 0 0\n";
+        let own = Some(Path::new("/mnt/mydisk"));
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", mounts, own, &|_| true).as_deref(),
+            Some("/mnt/mydisk")
+        );
+    }
+
+    #[test]
+    fn test_permanent_mount_point_avoids_a_directory_with_files() {
+        let has_files = |dir: &Path| dir == Path::new("/mnt/mydisk");
+        assert_eq!(
+            permanent_mount_point("My Disk", "AB-12", "", None, &has_files).as_deref(),
             Some("/mnt/mydisk-ab-12")
         );
     }
