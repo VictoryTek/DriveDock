@@ -341,7 +341,12 @@ impl Window {
 
     /// A row button that opens `mount_point` in the file manager.
     fn open_button(mount_point: &Path, status: StatusHandle) -> gtk::Button {
-        let button = Self::action_button("folder-open-symbolic", "Open in Files");
+        let button = gtk::Button::builder()
+            .icon_name("folder-open-symbolic")
+            .tooltip_text("Open in Files")
+            .valign(gtk::Align::Center)
+            .css_classes(vec!["flat".to_string()])
+            .build();
 
         let mount_point = mount_point.to_path_buf();
         button.connect_clicked(move |button| {
@@ -499,12 +504,14 @@ impl Window {
 
     /// A flat icon button for a row action.
     fn action_button(icon: &str, tooltip: &str) -> gtk::Button {
-        gtk::Button::builder()
+        let button = gtk::Button::builder()
             .icon_name(icon)
             .tooltip_text(tooltip)
             .valign(gtk::Align::Center)
-            .css_classes(vec!["flat".to_string()])
-            .build()
+            .build();
+        // Added, not set in the builder, which would drop GTK's "image-button".
+        button.add_css_class("flat");
+        button
     }
 
     /// List a share typed by the user in `typed`, and dock it if it is not docked.
@@ -598,6 +605,13 @@ mod tests {
             .iter()
             .find_map(|widget| widget.downcast_ref::<gtk::CheckButton>())
             .expect("a permanently dock box");
+        for button in widgets.iter().filter(|widget| widget.is::<gtk::Button>()) {
+            let tooltip = button.tooltip_text().unwrap_or_default();
+            if tooltip.starts_with("Dock") || tooltip.starts_with("Undock") {
+                // GTK's own class for icon buttons, which sizes them.
+                assert!(button.has_css_class("image-button"), "{tooltip}");
+            }
+        }
         let tooltips = widgets
             .iter()
             .filter_map(|widget| widget.tooltip_text())
