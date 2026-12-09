@@ -67,6 +67,10 @@ const FSTAB_PATH: &str = "/etc/fstab";
 /// Locked while rewriting fstab. fstab itself cannot be the lock, because each
 /// rewrite replaces it with a new file. `/run` is writable by root only.
 const FSTAB_LOCK_PATH: &str = "/run/drivedock-fstab.lock";
+/// Held for a whole request, so that two requests cannot both find a slug free and then
+/// share its mount point, credentials file or fstab tag. Not the fstab lock, which each
+/// fstab rewrite takes inside it.
+const OPERATION_LOCK_PATH: &str = "/run/drivedock-operation.lock";
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -108,6 +112,7 @@ fn run() -> Result<(), String> {
         return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
+    let _operation = lock_exclusive(Path::new(OPERATION_LOCK_PATH))?;
 
     if matches!(subcommand.as_str(), "mount" | "persist") {
         let fstab = match fs::read_to_string(FSTAB_PATH) {
@@ -364,12 +369,8 @@ fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), Strin
 /// Holding an exclusive `flock` on `lock_path`, read `path`, run `transform` over
 /// its contents, and replace it atomically (temp file + `rename()`). The temp file
 /// and then the directory are synced, so a crash leaves the old or the new file.
-fn rewrite_locked(
-    path: &Path,
-    lock_path: &Path,
-    transform: impl FnOnce(&str) -> String,
-) -> Result<(), String> {
-    let shown = path.display();
+/// Take an exclusive `flock` on `lock_path`, held until the returned file is dropped.
+fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -387,6 +388,16 @@ fn rewrite_locked(
             std::io::Error::last_os_error()
         ));
     }
+    Ok(lock)
+}
+
+fn rewrite_locked(
+    path: &Path,
+    lock_path: &Path,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<(), String> {
+    let shown = path.display();
+    let _lock = lock_exclusive(lock_path)?;
 
     let contents = read_or_empty(path)?;
     let updated = transform(&contents);
