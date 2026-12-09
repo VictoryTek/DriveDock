@@ -94,7 +94,7 @@ mod tests {
         assert!(msg.contains("/mnt/media-fileserver"));
         assert!(msg.contains("//fileserver/media"));
         assert!(msg.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
-        assert!(msg.contains(r#""_netdev" "nosuid" "nodev" ];"#));
+        assert!(msg.contains(r#""_netdev" "nofail" "nosuid" "nodev" ];"#));
         assert!(msg.contains("fileSystems"));
     }
 

@@ -663,7 +663,7 @@ fn mount_options(options: &str, cred_path: Option<&Path>) -> String {
 
 /// Build the `/etc/fstab` line for a network share mount, tagged with
 /// `# drivedock:<slug>` so it can be found/replaced/removed idempotently.
-/// `_netdev` is always included, and is mandatory (without it, systemd's fstab
+/// `nofail` is always included. `_netdev` is always included, and is mandatory (without it, systemd's fstab
 /// generator does not order the mount after network availability).
 fn build_fstab_line(
     source: &str,
@@ -674,8 +674,12 @@ fn build_fstab_line(
     slug: &str,
 ) -> String {
     let mut opts = mount_options(options, cred_path.map(Path::new));
-    if !opts.split(',').any(|o| o == "_netdev") {
-        opts.push_str(",_netdev");
+    // `nofail`: an unreachable share must not stop boot.
+    for required in ["_netdev", "nofail"] {
+        if !opts.split(',').any(|o| o == required) {
+            opts.push(',');
+            opts.push_str(required);
+        }
     }
 
     // fstab splits fields on spaces and decodes `\040` back into one.
@@ -780,7 +784,7 @@ mod tests {
         let line = build_fstab_line("//fileserver/My Share", "/mnt/myshare", "cifs", "", None, "myshare");
         assert_eq!(
             line,
-            "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev 0 0  # drivedock:myshare"
+            "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev,nofail 0 0  # drivedock:myshare"
         );
     }
 
@@ -812,6 +816,7 @@ mod tests {
         );
         assert!(line.starts_with("//fileserver/media /mnt/media-fileserver cifs "));
         assert!(line.contains("_netdev"));
+        assert!(line.contains("nofail"));
         assert!(line.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
         assert!(line.ends_with("# drivedock:media-fileserver"));
     }
@@ -821,7 +826,7 @@ mod tests {
         let line = build_fstab_line("host:/export", "/mnt/nfs-share", "nfs", "ro", None, "nfs-share");
         assert_eq!(
             line,
-            "host:/export /mnt/nfs-share nfs ro,nosuid,nodev,_netdev 0 0  # drivedock:nfs-share"
+            "host:/export /mnt/nfs-share nfs ro,nosuid,nodev,_netdev,nofail 0 0  # drivedock:nfs-share"
         );
     }
 
@@ -1123,7 +1128,7 @@ mod tests {
         let cred = "/etc/drivedock/credentials/media.cred";
         // As written by `persist`, and as NixOS generates it from `fileSystems` (no tag).
         for fstab in [
-            "//fs/media /mnt/media cifs credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev,_netdev 0 0  # drivedock:media\n",
+            "//fs/media /mnt/media cifs credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev,_netdev,nofail 0 0  # drivedock:media\n",
             "UUID=1 / ext4 defaults 0 1\n//fs/media\t/mnt/media\tcifs\t_netdev,credentials=/etc/drivedock/credentials/media.cred\t0\t0\n",
             "//fs/media /mnt/media cifs cred=/etc/drivedock/credentials/media.cred 0 0\n",
         ] {
