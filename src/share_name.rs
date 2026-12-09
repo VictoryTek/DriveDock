@@ -4,7 +4,7 @@
 /// Sanitize an arbitrary share name into the slug used for its mount point
 /// (`/mnt/<slug>`), credentials filename and fstab tag: lowercase ASCII
 /// alphanumerics, `-`, and `_` only; everything else is dropped. A non-empty name
-/// with nothing left (e.g. "Фото") gets `share-<hash of the name>`, so it still has a
+/// with nothing left (e.g. "Фото") gets `share-<64-bit hash of the name>`, so it still has a
 /// stable, distinct slug. An empty name stays empty. Slugs are idempotent.
 pub fn slugify(name: &str) -> String {
     let slug: String = name
@@ -17,7 +17,7 @@ pub fn slugify(name: &str) -> String {
         let hash = name.bytes().fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         });
-        return format!("share-{:08x}", hash as u32);
+        return format!("share-{hash:016x}");
     }
     slug
 }
