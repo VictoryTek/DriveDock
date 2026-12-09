@@ -88,6 +88,10 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
         tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
     }
 
+    if let Ok(proc_mounts) = read_proc_mounts() {
+        add_unlisted_mounts(&mut shares, &proc_mounts);
+    }
+
     for share in &mut shares {
         share.persisted = is_persisted(&fstab, share);
     }
@@ -104,6 +108,48 @@ fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
             shares.push(share.clone());
         }
     }
+}
+
+/// Add the network mounts under `/mnt/` that no listed share accounts for, so a share
+/// that discovery misses can still be opened and undocked.
+fn add_unlisted_mounts(shares: &mut Vec<NetworkShare>, proc_mounts: &str) {
+    for (source, dir) in network_mounts(proc_mounts) {
+        if !dir.starts_with("/mnt/") {
+            continue;
+        }
+        let Some(uri) = uri_from_mount_source(&source) else {
+            continue;
+        };
+        if shares
+            .iter()
+            .any(|s| mount_source_from_uri(&s.uri).as_deref() == Some(source.as_str()))
+        {
+            continue;
+        }
+        let name = source.rsplit(['/', ':']).find(|part| !part.is_empty());
+        shares.push(NetworkShare {
+            display_name: name.unwrap_or(&source).to_string(),
+            protocol: NetworkShare::protocol_from_uri(&uri),
+            uri,
+            mount_point: Some(PathBuf::from(dir)),
+            persisted: false,
+        });
+    }
+}
+
+/// The inverse of `mount_source_from_uri`: `//host/share` becomes `smb://host/share`,
+/// `host:/export` becomes `nfs://host/export`. `None` if the source is neither, or
+/// does not survive the round trip.
+fn uri_from_mount_source(source: &str) -> Option<String> {
+    let escape = |s: &str, allowed: &str| glib::Uri::escape_string(s, Some(allowed), false);
+    let uri = if let Some(rest) = source.strip_prefix("//") {
+        let (host, path) = rest.split_once('/')?;
+        format!("smb://{}/{}", escape(host, "[]:"), escape(path, "/"))
+    } else {
+        let (host, path) = source.split_once(":/")?;
+        format!("nfs://{}/{}", escape(host, "[]:"), escape(path, "/"))
+    };
+    (mount_source_from_uri(&uri).as_deref() == Some(source)).then_some(uri)
 }
 
 /// Enumerate the top-level of GVfs's virtual `network:///` root (discovered servers),
@@ -332,6 +378,32 @@ mod tests {
         );
         let uris: Vec<&str> = shares.iter().map(|s| s.uri.as_str()).collect();
         assert_eq!(uris, ["smb://nas/My%20Share", "nfs://nas/export"]);
+    }
+
+    #[test]
+    fn test_unlisted_mounts_under_mnt_are_listed_once() {
+        let mut shares = vec![share_from_address("smb://nas/media").unwrap()];
+        let proc_mounts = "//nas/media /mnt/media cifs rw 0 0\n\
+             //nas/My\\040Share /mnt/my-share cifs rw 0 0\n\
+             //nas/My\\040Share /mnt/again cifs rw 0 0\n\
+             nas:/export/films /mnt/films nfs4 rw 0 0\n\
+             //nas/elsewhere /srv/elsewhere cifs rw 0 0\n\
+             /dev/sda1 /mnt/disk ext4 rw 0 0\n";
+        add_unlisted_mounts(&mut shares, proc_mounts);
+        let listed: Vec<_> = shares
+            .iter()
+            .map(|s| (s.uri.as_str(), s.display_name.as_str(), s.mount_point.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("smb://nas/media", "media", None),
+                ("smb://nas/My%20Share", "My Share", Some(PathBuf::from("/mnt/my-share"))),
+                ("nfs://nas/export/films", "films", Some(PathBuf::from("/mnt/films"))),
+            ]
+        );
+        assert_eq!(shares[1].protocol, "SMB");
+        assert_eq!(shares[2].protocol, "NFS");
     }
 
     #[test]
