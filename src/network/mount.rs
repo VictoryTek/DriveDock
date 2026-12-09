@@ -11,6 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use libadwaita as adw;
 use serde::Serialize;
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use crate::dock::{self, DockResult};
@@ -356,6 +357,22 @@ pub async fn set_persistent(
     Ok(DockResult { message })
 }
 
+/// The user dismissed the credentials dialog, so the operation must not run.
+#[derive(Debug)]
+pub struct Cancelled;
+
+/// The credentials to run an operation on a share with. `ask` is awaited only when
+/// they are `needed`; `Ok(None)` means they are not.
+pub async fn credentials_for(
+    needed: bool,
+    ask: impl Future<Output = Option<Credentials>>,
+) -> Result<Option<Credentials>, Cancelled> {
+    if !needed {
+        return Ok(None);
+    }
+    ask.await.map(Some).ok_or(Cancelled)
+}
+
 /// Present a minimal credential-collection dialog (username/domain/password) and
 /// asynchronously return what the user entered, or `None` if they cancelled.
 ///
@@ -469,6 +486,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(code, None);
+    }
+
+    #[test]
+    fn test_cancelling_the_credentials_dialog_is_not_a_guest_mount() {
+        let for_answer = |needed, answer: Option<Credentials>| {
+            glib::MainContext::new().block_on(credentials_for(needed, async { answer }))
+        };
+        let entered = Credentials {
+            username: "ana".to_string(),
+            ..Default::default()
+        };
+
+        assert!(matches!(for_answer(true, None), Err(Cancelled)));
+        assert!(matches!(for_answer(true, Some(entered)), Ok(Some(c)) if c.username == "ana"));
+        assert!(matches!(for_answer(false, None), Ok(None)), "nothing to cancel");
     }
 
     #[test]

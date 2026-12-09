@@ -637,10 +637,11 @@ impl Window {
                 let busy = claim_row(check, &refresher, &share.busy_key());
                 glib::spawn_future_local(async move {
                     let _busy = busy;
-                    let creds = if enable && share.protocol == "SMB" {
-                        network::collect_credentials(parent_window.as_ref()).await
-                    } else {
-                        None
+                    let needed = enable && share.protocol == "SMB";
+                    let ask = network::collect_credentials(parent_window.as_ref());
+                    let Ok(creds) = network::credentials_for(needed, ask).await else {
+                        revert();
+                        return;
                     };
 
                     let result = network::set_persistent(&share, creds, enable).await;
@@ -762,8 +763,8 @@ impl Window {
         refresher.now();
     }
 
-    /// Mount `share`, asking for credentials first if it is SMB. `busy` is held until
-    /// that ends.
+    /// Mount `share`, asking for credentials first if it is SMB; cancelling that
+    /// mounts nothing. `busy` is held until this ends.
     fn dock_share(
         share: network::NetworkShare,
         parent: Option<gtk::Window>,
@@ -772,10 +773,10 @@ impl Window {
     ) {
         glib::spawn_future_local(async move {
             let _busy = busy;
-            let creds = if share.protocol == "SMB" {
-                network::collect_credentials(parent.as_ref()).await
-            } else {
-                None
+            let needed = share.protocol == "SMB";
+            let ask = network::collect_credentials(parent.as_ref());
+            let Ok(creds) = network::credentials_for(needed, ask).await else {
+                return;
             };
 
             match network::mount_share(&share, creds).await {
