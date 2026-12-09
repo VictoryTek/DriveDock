@@ -46,19 +46,29 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::
         .await
         .map_err(|e| anyhow!("Unmount failed: {e}"))?;
 
-    udisks.unmount(&object).await.map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("busy") || msg.contains("in use") || msg.contains("Busy") {
-            anyhow!("Device is busy: {}", mount_point.display())
-        } else if msg.contains("NotAuthorized") || msg.contains("permission") {
-            anyhow!("Permission denied: unmounting requires elevated privileges")
-        } else {
-            anyhow!("Unmount failed: {msg}")
-        }
-    })?;
+    udisks
+        .unmount(&object)
+        .await
+        .map_err(|e| unmount_error(e, mount_point))?;
 
     tracing::info!("Successfully unmounted: {}", mount_point.display());
     Ok(())
+}
+
+/// The user-facing error for a failed unmount, chosen by the UDisks2 D-Bus error
+/// name (`udisks2::Error`), not by its message text.
+fn unmount_error(err: anyhow::Error, mount_point: &Path) -> anyhow::Error {
+    match err.downcast_ref::<udisks2::Error>() {
+        Some(udisks2::Error::DeviceBusy) => {
+            anyhow!("Device is busy: {}", mount_point.display())
+        }
+        Some(
+            udisks2::Error::NotAuthorized
+            | udisks2::Error::NotAuthorizedCanObtain
+            | udisks2::Error::NotAuthorizedDismissed,
+        ) => anyhow!("Permission denied: unmounting requires elevated privileges"),
+        _ => anyhow!("Unmount failed: {err}"),
+    }
 }
 
 /// fstab options of a permanent local dock. `nofail` keeps an unplugged drive from
@@ -227,6 +237,20 @@ mod tests {
         assert!(is_critical_mount(Path::new("/usr")));
         assert!(!is_critical_mount(Path::new("/mnt/data")));
         assert!(!is_critical_mount(Path::new("/run/media/user/disk")));
+    }
+
+    #[test]
+    fn unmount_error_follows_the_dbus_error_not_the_text() {
+        let mp = Path::new("/mnt/data");
+        let busy = unmount_error(anyhow::Error::new(udisks2::Error::DeviceBusy), mp);
+        assert_eq!(busy.to_string(), "Device is busy: /mnt/data");
+
+        let denied = unmount_error(anyhow::Error::new(udisks2::Error::NotAuthorized), mp);
+        assert!(denied.to_string().starts_with("Permission denied"), "{denied}");
+
+        // Message text that merely mentions "busy" is not a busy error.
+        let other = unmount_error(anyhow!("the busy bee permission"), mp);
+        assert!(other.to_string().starts_with("Unmount failed"), "{other}");
     }
 
     #[test]
