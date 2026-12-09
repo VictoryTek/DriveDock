@@ -544,7 +544,7 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
 }
 
 /// Parse `/proc/mounts` contents and check whether `mount_point` is currently
-/// mounted with a `cifs`/`cifs2`/`nfs`/`nfs4` filesystem whose source matches
+/// mounted with a `cifs`/`smb3`/`nfs`/`nfs4` filesystem whose source matches
 /// `source`.
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
     network_mounts(proc_mounts)

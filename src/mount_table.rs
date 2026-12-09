@@ -1,10 +1,10 @@
 //! Reading `/proc/mounts`, shared by the GUI and the privileged mount helper (which
 //! includes this file by path). `std` only, so the helper stays free of GTK/gio/glib.
 
-/// The `(source, mount point)` of each `cifs`/`nfs` mount in a `/proc/mounts`
+/// The `(source, mount point)` of each `cifs`/`smb3`/`nfs` mount in a `/proc/mounts`
 /// snapshot, with the kernel's escapes decoded.
 pub fn network_mounts(proc_mounts: &str) -> impl Iterator<Item = (String, String)> + '_ {
-    const NETWORK_FS_TYPES: &[&str] = &["cifs", "cifs2", "nfs", "nfs4"];
+    const NETWORK_FS_TYPES: &[&str] = &["cifs", "smb3", "nfs", "nfs4"];
     proc_mounts.lines().filter_map(|line| {
         // The kernel escapes space and tab inside a field; any other whitespace (e.g.
         // U+3000 in a share name) is part of the field.
@@ -46,6 +46,18 @@ fn unescape_octal(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_network_mounts_recognises_kernel_network_types() {
+        // The kernel registers `cifs` and `smb3`; there is no `cifs2`.
+        let proc_mounts = "//fs/a /mnt/a cifs rw 0 0\n\
+             //fs/b /mnt/b smb3 rw 0 0\n\
+             fs:/c /mnt/c nfs rw 0 0\n\
+             fs:/d /mnt/d nfs4 rw 0 0\n\
+             //fs/e /mnt/e cifs2 rw 0 0\n";
+        let dirs: Vec<_> = network_mounts(proc_mounts).map(|(_, dir)| dir).collect();
+        assert_eq!(dirs, ["/mnt/a", "/mnt/b", "/mnt/c", "/mnt/d"]);
+    }
 
     #[test]
     fn test_network_mounts_decodes_kernel_escapes() {
