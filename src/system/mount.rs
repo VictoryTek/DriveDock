@@ -117,7 +117,11 @@ pub async fn set_permanent(
         permanent_mount_point(drive, &fstab)
             .ok_or_else(|| anyhow!("{} has no name or UUID to mount it by", drive.device))?
     } else {
-        mount_point.display().to_string()
+        // The entry written when enabling, not the session path it is mounted at.
+        drive
+            .fstab_dirs
+            .first()
+            .map_or_else(|| mount_point.display().to_string(), |d| d.display().to_string())
     };
 
     if enable {
