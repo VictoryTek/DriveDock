@@ -106,7 +106,11 @@ fn resolve_slug(share: &NetworkShare, proc_mounts: &str, fstab: &str) -> String 
         let dir = network_mount_point(proc_mounts, &share.uri)?;
         Some(dir.strip_prefix("/mnt").ok()?.to_str()?.to_string())
     };
-    if let Some(slug) = tagged_slug(fstab, &source).into_iter().chain(mounted()).find(valid) {
+    if let Some(slug) = tagged_slug(fstab, &source)
+        .into_iter()
+        .chain(mounted())
+        .find(valid)
+    {
         return slug;
     }
 
@@ -375,9 +379,7 @@ pub async fn credentials_for(
 /// `interactive_mount_operation()` (GVfs `ask-password` handler), but returns plain
 /// Rust strings instead of answering a `gio::MountOperation` signal - the privileged
 /// helper (not GVfs) performs the actual mount.
-pub async fn collect_credentials(
-    parent: Option<&gtk::Window>,
-) -> Result<Credentials, Cancelled> {
+pub async fn collect_credentials(parent: Option<&gtk::Window>) -> Result<Credentials, Cancelled> {
     use adw::prelude::*;
     use futures::channel::oneshot;
 
@@ -497,7 +499,10 @@ mod tests {
 
         assert!(matches!(for_answer(true, Err(Cancelled)), Err(Cancelled)));
         assert!(matches!(for_answer(true, Ok(entered)), Ok(Some(c)) if c.username == "ana"));
-        assert!(matches!(for_answer(false, Err(Cancelled)), Ok(None)), "never asked");
+        assert!(
+            matches!(for_answer(false, Err(Cancelled)), Ok(None)),
+            "never asked"
+        );
     }
 
     #[test]
@@ -540,9 +545,18 @@ mod tests {
 
         assert!(is_persisted(fstab, &share("smb://fileserver/tv")));
         assert!(is_persisted(fstab, &share("smb://fileserver/media2")));
-        assert!(!is_persisted(fstab, &share("smb://fileserver/media")), "prefix of another slug");
-        assert!(!is_persisted(fstab, &share("smb://fileserver/old")), "commented-out entry");
-        assert!(!is_persisted(fstab, &share("smb://other/tv")), "same name, other server");
+        assert!(
+            !is_persisted(fstab, &share("smb://fileserver/media")),
+            "prefix of another slug"
+        );
+        assert!(
+            !is_persisted(fstab, &share("smb://fileserver/old")),
+            "commented-out entry"
+        );
+        assert!(
+            !is_persisted(fstab, &share("smb://other/tv")),
+            "same name, other server"
+        );
     }
 
     #[test]
@@ -550,7 +564,10 @@ mod tests {
         let proc_mounts = "//nas1/media /mnt/media cifs rw 0 0\n//nas1/tv /srv/tv cifs rw 0 0\n";
         let check = |address| check_connect(&share(address), proc_mounts);
 
-        assert_eq!(check("smb://nas1/media"), Connect::DockedAt("/mnt/media".into()));
+        assert_eq!(
+            check("smb://nas1/media"),
+            Connect::DockedAt("/mnt/media".into())
+        );
         assert_eq!(check("smb://nas1/tv"), Connect::DockedAt("/srv/tv".into()));
         assert_eq!(check("smb://nas2/media"), Connect::Dock);
     }
@@ -564,14 +581,23 @@ mod tests {
         assert_eq!(slug("smb://nas2/films", "", ""), "films");
         assert_eq!(slug("smb://nas2/media", proc_mounts, fstab), "media-nas2");
         assert_eq!(slug("smb://nas2/tv", "", fstab), "tv-nas2", "fstab tag");
-        assert_eq!(slug("nfs://nas2/export/media", proc_mounts, ""), "media-nas2");
+        assert_eq!(
+            slug("nfs://nas2/export/media", proc_mounts, ""),
+            "media-nas2"
+        );
         // The host's slug is taken too.
         let both = "//nas1/media /mnt/media cifs rw 0 0\n//x/y /mnt/media-nas2 cifs rw 0 0\n";
         let hashed = slug("smb://nas2/media", both, "");
-        assert!(hashed.starts_with("media-") && hashed.len() == "media-".len() + 16, "{hashed}");
+        assert!(
+            hashed.starts_with("media-") && hashed.len() == "media-".len() + 16,
+            "{hashed}"
+        );
         assert_eq!(hashed, slug("smb://nas2/media", both, ""), "stable");
         // A local disk uses the name as well.
-        assert_eq!(slug("smb://nas/media", "/dev/sdb1 /mnt/media ext4 rw 0 0\n", ""), "media-nas");
+        assert_eq!(
+            slug("smb://nas/media", "/dev/sdb1 /mnt/media ext4 rw 0 0\n", ""),
+            "media-nas"
+        );
         // No ASCII name at all.
         assert!(slug("smb://nas/!!!", "", "").starts_with("share-"));
     }
@@ -580,13 +606,20 @@ mod tests {
     fn test_a_docked_share_keeps_its_slug() {
         let fstab = "//nas/My\\040Share /mnt/backups cifs _netdev 0 0  # drivedock:backups\n";
         let mounted = "//nas/My\\040Share /mnt/team cifs rw 0 0\n";
-        let slug = |proc_mounts, fstab| resolve_slug(&share("smb://nas/My Share"), proc_mounts, fstab);
+        let slug =
+            |proc_mounts, fstab| resolve_slug(&share("smb://nas/My Share"), proc_mounts, fstab);
         assert_eq!(slug("", fstab), "backups");
         assert_eq!(slug(mounted, fstab), "backups");
         assert_eq!(slug(mounted, ""), "team");
         // Not a place DriveDock can name, and another share's entry.
-        assert_eq!(slug("//nas/My\\040Share /srv/team cifs rw 0 0\n", ""), "myshare");
-        assert_eq!(slug("", "//nas/other /mnt/x cifs _netdev 0 0  # drivedock:x\n"), "myshare");
+        assert_eq!(
+            slug("//nas/My\\040Share /srv/team cifs rw 0 0\n", ""),
+            "myshare"
+        );
+        assert_eq!(
+            slug("", "//nas/other /mnt/x cifs _netdev 0 0  # drivedock:x\n"),
+            "myshare"
+        );
     }
 
     #[test]

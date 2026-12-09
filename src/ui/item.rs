@@ -152,14 +152,16 @@ impl Item {
     pub async fn undock(&self, dir: &Path) -> Result<String, String> {
         let status = format_args!("Failed to undock {}", self.noun());
         match self {
-            Item::Drive(drive) => {
-                system::unmount_drive(drive, dir)
-                    .await
-                    .map(|()| format!("Undocked {}", dir.display()))
-                    .map_err(|e| {
-                        failure(format_args!("Failed to undock {}", dir.display()), status, e)
-                    })
-            }
+            Item::Drive(drive) => system::unmount_drive(drive, dir)
+                .await
+                .map(|()| format!("Undocked {}", dir.display()))
+                .map_err(|e| {
+                    failure(
+                        format_args!("Failed to undock {}", dir.display()),
+                        status,
+                        e,
+                    )
+                }),
             Item::Share(share) => network::unmount_share(share)
                 .await
                 .map(|()| format!("Undocked {}", share.uri))
@@ -248,7 +250,10 @@ mod tests {
     fn test_state_says_what_can_be_done_with_the_mount() {
         let data = PathBuf::from("/mnt/data");
         assert_eq!(drive(None, false).state(), State::Undocked);
-        assert_eq!(drive(Some("/mnt/data"), true).state(), State::Docked(data.clone()));
+        assert_eq!(
+            drive(Some("/mnt/data"), true).state(),
+            State::Docked(data.clone())
+        );
         assert_eq!(drive(Some("/"), false).state(), State::System("/".into()));
         assert_eq!(share(None, false).state(), State::Undocked);
         assert_eq!(share(Some("/mnt/data"), false).state(), State::Docked(data));
@@ -258,8 +263,14 @@ mod tests {
     fn test_drives_and_shares_describe_themselves() {
         let mounted = drive(Some("/mnt/data"), true);
         assert_eq!(mounted.title(), "data");
-        assert_eq!(mounted.subtitle(), "/dev/nvme0n1p1 \u{2022} /mnt/data \u{2022} ext4");
-        assert_eq!(drive(None, false).subtitle(), "/dev/nvme0n1p1 \u{2022} Not mounted");
+        assert_eq!(
+            mounted.subtitle(),
+            "/dev/nvme0n1p1 \u{2022} /mnt/data \u{2022} ext4"
+        );
+        assert_eq!(
+            drive(None, false).subtitle(),
+            "/dev/nvme0n1p1 \u{2022} Not mounted"
+        );
         assert_eq!(mounted.icon(), "drive-harddisk-solidstate-symbolic");
         assert_eq!(mounted.kind(), "Local");
         assert_eq!(mounted.key(), "/dev/nvme0n1p1");

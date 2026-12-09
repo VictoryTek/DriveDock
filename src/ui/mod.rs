@@ -10,7 +10,10 @@ pub mod window;
 #[cfg(test)]
 fn gtk_test(test: impl FnOnce() + Send + std::panic::UnwindSafe + 'static) {
     // CI has no display; GTK widgets cannot be created there.
-    if ["WAYLAND_DISPLAY", "DISPLAY"].iter().all(|var| std::env::var_os(var).is_none()) {
+    if ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .all(|var| std::env::var_os(var).is_none())
+    {
         eprintln!("skipped: no display");
         return;
     }

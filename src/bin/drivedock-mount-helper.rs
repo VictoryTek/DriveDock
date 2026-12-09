@@ -96,9 +96,9 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let subcommand = std::env::args()
-        .nth(1)
-        .ok_or_else(|| "usage: drivedock-mount-helper <mount|unmount|persist|unpersist>".to_string())?;
+    let subcommand = std::env::args().nth(1).ok_or_else(|| {
+        "usage: drivedock-mount-helper <mount|unmount|persist|unpersist>".to_string()
+    })?;
 
     let mut input = String::new();
     std::io::stdin()
@@ -148,14 +148,18 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     // `0755` by default, so no unprivileged process can plant a symlink there to
     // redirect this mkdir. This assumption would need revisiting if `/mnt` permissions
     // are ever loosened.
-    fs::create_dir_all(mount_point)
-        .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
+    fs::create_dir_all(mount_point).map_err(|e| {
+        format!(
+            "failed to create mount point {}: {e}",
+            mount_point.display()
+        )
+    })?;
 
     let cred_path = has_credentials(request).then(|| credentials_path(slug));
     mount_share(request, cred_path.as_deref()).map_err(|error| {
-        let cleanup = cred_path
-            .as_deref()
-            .map_or(Ok(()), |path| remove_unused_credentials(Path::new(FSTAB_PATH), path));
+        let cleanup = cred_path.as_deref().map_or(Ok(()), |path| {
+            remove_unused_credentials(Path::new(FSTAB_PATH), path)
+        });
         match cleanup {
             Ok(()) => error,
             Err(cleanup) => format!("{error}; {cleanup}"),
@@ -184,7 +188,11 @@ fn mount_share(request: &Request, cred_path: Option<&Path>) -> Result<(), String
     let binary = match request.fs_type.as_str() {
         "cifs" => resolve_binary("mount.cifs")?,
         "nfs" | "nfs4" => resolve_binary("mount.nfs")?,
-        other => return Err(format!("unsupported fs_type '{other}' (expected cifs|nfs|nfs4)")),
+        other => {
+            return Err(format!(
+                "unsupported fs_type '{other}' (expected cifs|nfs|nfs4)"
+            ))
+        }
     };
 
     let mut cmd = Command::new(binary);
@@ -443,8 +451,7 @@ fn rewrite_locked(
 /// reduced by `slugify` instead). All fields are untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
 /// root-executed mount binary.
 fn validate_request(request: &Request) -> Result<(), String> {
-    validate_mount_point(&request.mount_point)
-        .map_err(|e| format!("invalid mount_point: {e}"))?;
+    validate_mount_point(&request.mount_point).map_err(|e| format!("invalid mount_point: {e}"))?;
     if !ALLOWED_FS_TYPES.contains(&request.fs_type.as_str()) {
         return Err(format!(
             "unsupported fs_type {:?} (expected one of {ALLOWED_FS_TYPES:?})",
@@ -460,8 +467,13 @@ fn validate_request(request: &Request) -> Result<(), String> {
         ("password", &request.password),
         ("domain", &request.domain),
     ] {
-        if value.as_ref().is_some_and(|v| v.contains(['\n', '\r', '\0'])) {
-            return Err(format!("invalid {name}: must not contain line breaks or NUL"));
+        if value
+            .as_ref()
+            .is_some_and(|v| v.contains(['\n', '\r', '\0']))
+        {
+            return Err(format!(
+                "invalid {name}: must not contain line breaks or NUL"
+            ));
         }
     }
     Ok(())
@@ -539,7 +551,9 @@ fn validate_source(source: &str, fs_type: &str) -> Result<(), String> {
     };
     match host {
         Some(host)
-            if !host.is_empty() && !host.starts_with(['-', '/', '#']) && !host.contains(char::is_whitespace) =>
+            if !host.is_empty()
+                && !host.starts_with(['-', '/', '#'])
+                && !host.contains(char::is_whitespace) =>
         {
             Ok(())
         }
@@ -584,7 +598,9 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             {
-                return Err("mount_point name may only use A-Z, a-z, 0-9, '.', '_', '-'".to_string());
+                return Err(
+                    "mount_point name may only use A-Z, a-z, 0-9, '.', '_', '-'".to_string()
+                );
             }
         }
         _ => return Err("mount_point contains an invalid path component".to_string()),
@@ -777,12 +793,23 @@ mod tests {
     #[test]
     fn test_is_mounted_decodes_escaped_source() {
         let proc_mounts = "//fileserver/My\\040Share /mnt/myshare cifs rw 0 0\n";
-        assert!(is_mounted(proc_mounts, "/mnt/myshare", "//fileserver/My Share"));
+        assert!(is_mounted(
+            proc_mounts,
+            "/mnt/myshare",
+            "//fileserver/My Share"
+        ));
     }
 
     #[test]
     fn test_build_fstab_line_escapes_spaces_in_source() {
-        let line = build_fstab_line("//fileserver/My Share", "/mnt/myshare", "cifs", "", None, "myshare");
+        let line = build_fstab_line(
+            "//fileserver/My Share",
+            "/mnt/myshare",
+            "cifs",
+            "",
+            None,
+            "myshare",
+        );
         assert_eq!(
             line,
             "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev,nofail 0 0  # drivedock:myshare"
@@ -802,7 +829,11 @@ mod tests {
     #[test]
     fn test_is_mounted_not_present() {
         let proc_mounts = "/dev/sda1 / ext4 rw,relatime 0 0\n";
-        assert!(!is_mounted(proc_mounts, "/mnt/media-fileserver", "//fileserver/media"));
+        assert!(!is_mounted(
+            proc_mounts,
+            "/mnt/media-fileserver",
+            "//fileserver/media"
+        ));
     }
 
     #[test]
@@ -824,7 +855,14 @@ mod tests {
 
     #[test]
     fn test_build_fstab_line_always_adds_nosuid_nodev() {
-        let line = build_fstab_line("host:/export", "/mnt/nfs-share", "nfs", "ro", None, "nfs-share");
+        let line = build_fstab_line(
+            "host:/export",
+            "/mnt/nfs-share",
+            "nfs",
+            "ro",
+            None,
+            "nfs-share",
+        );
         assert_eq!(
             line,
             "host:/export /mnt/nfs-share nfs ro,nosuid,nodev,_netdev,nofail 0 0  # drivedock:nfs-share"
@@ -865,7 +903,9 @@ mod tests {
              //fileserver/media2 /mnt/media2 cifs defaults,_netdev 0 0  # drivedock:media2\n";
         let stripped = strip_tagged_line(fstab, "media");
         assert!(!stripped.contains("drivedock:media\n"));
-        assert!(!stripped.lines().any(|l| l.trim_end().ends_with("# drivedock:media")));
+        assert!(!stripped
+            .lines()
+            .any(|l| l.trim_end().ends_with("# drivedock:media")));
         assert!(stripped.contains("drivedock:media2"));
         assert!(stripped.contains("UUID=1234"));
     }
@@ -917,10 +957,16 @@ mod tests {
         elsewhere.mount_point = "/mnt/other".to_string();
         let mounted = "//other/media /mnt/media cifs rw 0 0\n";
         assert!(check_slug_free(&elsewhere, "media", mounted, "").is_err());
-        assert_eq!(check("//fileserver/media /mnt/media cifs rw 0 0\n", ""), Ok(()));
+        assert_eq!(
+            check("//fileserver/media /mnt/media cifs rw 0 0\n", ""),
+            Ok(())
+        );
         let prefix = "//other/media /mnt/media2 cifs _netdev 0 0  # drivedock:media2\n";
         assert_eq!(check("", prefix), Ok(()), "prefix of another slug");
-        assert_eq!(check("", "//other/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n"), Ok(()));
+        assert_eq!(
+            check("", "//other/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n"),
+            Ok(())
+        );
     }
 
     #[test]
@@ -933,7 +979,14 @@ mod tests {
             }
             assert_eq!(validate_request(&request), Ok(()), "{fs_type}");
         }
-        for fs_type in ["", "ext4", "cifs ", "cifs\t", "cifs\0", "cifs\n/dev/sda1 / ext4 defaults 0 0"] {
+        for fs_type in [
+            "",
+            "ext4",
+            "cifs ",
+            "cifs\t",
+            "cifs\0",
+            "cifs\n/dev/sda1 / ext4 defaults 0 0",
+        ] {
             let mut request = cifs_request();
             request.fs_type = fs_type.to_string();
             assert!(validate_request(&request).is_err(), "{fs_type:?}");
@@ -1066,7 +1119,10 @@ mod tests {
                     1 => request.password = value,
                     _ => request.domain = value,
                 }
-                assert!(validate_request(&request).is_err(), "field {field}: {bad:?}");
+                assert!(
+                    validate_request(&request).is_err(),
+                    "field {field}: {bad:?}"
+                );
             }
         }
     }
@@ -1087,8 +1143,14 @@ mod tests {
     #[test]
     fn test_persist_without_credentials_reuses_existing_file_only() {
         let request = cifs_request();
-        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Reuse);
-        assert_eq!(persist_credentials_action(&request, false), CredentialsAction::Omit);
+        assert_eq!(
+            persist_credentials_action(&request, true),
+            CredentialsAction::Reuse
+        );
+        assert_eq!(
+            persist_credentials_action(&request, false),
+            CredentialsAction::Omit
+        );
     }
 
     #[test]
@@ -1096,18 +1158,30 @@ mod tests {
         let mut request = cifs_request();
         request.username = Some(String::new());
         request.password = Some(String::new());
-        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Reuse);
-        assert_eq!(persist_credentials_action(&request, false), CredentialsAction::Write);
+        assert_eq!(
+            persist_credentials_action(&request, true),
+            CredentialsAction::Reuse
+        );
+        assert_eq!(
+            persist_credentials_action(&request, false),
+            CredentialsAction::Write
+        );
 
         request.password = Some("secret".to_string());
-        assert_eq!(persist_credentials_action(&request, true), CredentialsAction::Write);
+        assert_eq!(
+            persist_credentials_action(&request, true),
+            CredentialsAction::Write
+        );
     }
 
     #[test]
     fn test_mount_options_always_end_in_nosuid_nodev() {
         let cred = Path::new("/etc/drivedock/credentials/media.cred");
         assert_eq!(mount_options("", None), "nosuid,nodev");
-        assert_eq!(mount_options("ro,vers=3.0", None), "ro,vers=3.0,nosuid,nodev");
+        assert_eq!(
+            mount_options("ro,vers=3.0", None),
+            "ro,vers=3.0,nosuid,nodev"
+        );
         assert_eq!(
             mount_options("", Some(cred)),
             "credentials=/etc/drivedock/credentials/media.cred,nosuid,nodev"
@@ -1150,7 +1224,10 @@ mod tests {
     fn test_unused_credentials_are_removed_and_used_ones_kept() {
         let (fstab, _) = fstab_fixture("credentials");
         let cred = fstab.with_file_name("media.cred");
-        let entry = format!("//fs/media /mnt/media cifs credentials={} 0 0\n", cred.display());
+        let entry = format!(
+            "//fs/media /mnt/media cifs credentials={} 0 0\n",
+            cred.display()
+        );
 
         fs::write(&cred, "password=secret\n").unwrap();
         fs::write(&fstab, entry).unwrap();
@@ -1223,7 +1300,10 @@ mod tests {
         let failed = writers.into_iter().filter_map(|w| w.join().err()).count();
 
         assert_eq!(failed, 0, "writers failed");
-        assert_eq!(fs::read_to_string(&fstab).unwrap().lines().count(), 1 + 16 * 25);
+        assert_eq!(
+            fs::read_to_string(&fstab).unwrap().lines().count(),
+            1 + 16 * 25
+        );
         fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 

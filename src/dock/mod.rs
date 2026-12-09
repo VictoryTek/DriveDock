@@ -41,9 +41,9 @@ pub fn status_message(
              If you added a `fileSystems.\"{mount_point}\"` block to your NixOS configuration, \
              remove it there too and run nixos-rebuild for the change to fully take effect."
         ),
-        (Os::OtherLinux, true) => format!(
-            "\"{mount_point}\" will now mount automatically at boot (fstab entry added)."
-        ),
+        (Os::OtherLinux, true) => {
+            format!("\"{mount_point}\" will now mount automatically at boot (fstab entry added).")
+        }
         (Os::OtherLinux, false) => format!(
             "\"{mount_point}\" will no longer mount automatically at boot (fstab entry removed)."
         ),

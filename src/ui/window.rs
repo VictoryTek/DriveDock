@@ -1,7 +1,7 @@
-use gtk::prelude::*;
-use gtk::glib;
-use libadwaita as adw;
 use adw::prelude::*;
+use gtk::glib;
+use gtk::prelude::*;
+use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
@@ -361,10 +361,7 @@ impl Window {
                     Err(e) if e.matches(gtk::DialogError::Dismissed) => {}
                     Err(e) => {
                         tracing::error!("Failed to open {}: {e}", mount_point.display());
-                        status.set_error(&format!(
-                            "Failed to open {}: {e}",
-                            mount_point.display()
-                        ));
+                        status.set_error(&format!("Failed to open {}: {e}", mount_point.display()));
                     }
                 }
             });
@@ -438,7 +435,11 @@ impl Window {
             .valign(gtk::Align::Center)
             .build();
 
-        let used_fraction = if total > 0 { used as f64 / total as f64 } else { 0.0 };
+        let used_fraction = if total > 0 {
+            used as f64 / total as f64
+        } else {
+            0.0
+        };
         let level_bar = gtk::LevelBar::builder()
             .min_value(0.0)
             .max_value(1.0)
@@ -535,7 +536,11 @@ impl Window {
         typed.borrow_mut().push(share.clone());
         let key = share.busy_key();
         if let network::Connect::DockedAt(dir) = check {
-            status.set_ok(&format!("{} is already docked at {}", share.uri, dir.display()));
+            status.set_ok(&format!(
+                "{} is already docked at {}",
+                share.uri,
+                dir.display()
+            ));
         } else if !refresher.is_busy(&key) {
             let busy = refresher.busy(&key);
             Self::dock_item(Item::Share(share), parent, status.clone(), busy);
@@ -635,11 +640,17 @@ mod tests {
             );
             assert_eq!(
                 row(drive(Some("/mnt/data"), true)),
-                (tooltips(&[BOX, OPEN, "Undock (unmount) drive"]), (false, true))
+                (
+                    tooltips(&[BOX, OPEN, "Undock (unmount) drive"]),
+                    (false, true)
+                )
             );
             assert_eq!(
                 row(drive(Some("/"), false)),
-                (tooltips(&[BOX, OPEN, "System drive - cannot undock"]), (false, false))
+                (
+                    tooltips(&[BOX, OPEN, "System drive - cannot undock"]),
+                    (false, false)
+                )
             );
             assert_eq!(
                 row(share(None, true)),
@@ -647,7 +658,10 @@ mod tests {
             );
             assert_eq!(
                 row(share(Some("/mnt/media"), false)),
-                (tooltips(&[BOX, OPEN, "Undock (unmount) share"]), (false, true))
+                (
+                    tooltips(&[BOX, OPEN, "Undock (unmount) share"]),
+                    (false, true)
+                )
             );
         });
     }
