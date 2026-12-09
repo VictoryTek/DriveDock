@@ -30,9 +30,12 @@
 
 #[path = "../mount_table.rs"]
 mod mount_table;
+#[path = "../share_name.rs"]
+mod share_name;
 
 use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
+use share_name::slugify;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
@@ -403,15 +406,6 @@ fn rewrite_locked(
 // Pure, unit-tested logic
 // ---------------------------------------------------------------------------
 
-/// Sanitize an arbitrary share name into a filesystem/fstab-tag-safe slug:
-/// lowercase ASCII alphanumerics, `-`, and `_` only; everything else is dropped.
-fn slugify(name: &str) -> String {
-    name.chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
-}
-
 /// Check the request fields before any subcommand acts on them (`share_name` is
 /// reduced by `slugify` instead). All fields are untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
 /// root-executed mount binary.
@@ -670,13 +664,6 @@ fn strip_tagged_line(fstab_contents: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_slugify_basic() {
-        assert_eq!(slugify("media-fileserver"), "media-fileserver");
-        assert_eq!(slugify("Media Fileserver!"), "mediafileserver");
-        assert_eq!(slugify("../etc/passwd"), "etcpasswd");
-    }
 
     #[test]
     fn test_validate_mount_point_accepts_direct_child() {

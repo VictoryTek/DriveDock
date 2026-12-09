@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
+use crate::share_name::slugify;
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
@@ -41,19 +42,6 @@ struct MountRequest<'a> {
     password: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     domain: Option<&'a str>,
-}
-
-/// Sanitize a share's display name into the slug used for its mount point
-/// (`/mnt/<slug>`) and, on the helper side, its credentials filename and fstab tag.
-/// Mirrors `drivedock-mount-helper`'s own `slugify()` so the two agree on naming -
-/// duplicated rather than shared, since the helper deliberately has no dependency
-/// on this crate's non-`std` code (kept minimal/auditable, see the helper's doc
-/// comment).
-pub(crate) fn slugify(name: &str) -> String {
-    name.chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
 }
 
 /// The kernel filesystem type (`cifs`/`nfs`) for a share's protocol label, or
@@ -503,12 +491,6 @@ mod tests {
         assert!(matches!(for_answer(true, Err(Cancelled)), Err(Cancelled)));
         assert!(matches!(for_answer(true, Ok(entered)), Ok(Some(c)) if c.username == "ana"));
         assert!(matches!(for_answer(false, Err(Cancelled)), Ok(None)), "never asked");
-    }
-
-    #[test]
-    fn test_slugify() {
-        assert_eq!(slugify("Media Fileserver"), "mediafileserver");
-        assert_eq!(slugify("media-fileserver"), "media-fileserver");
     }
 
     #[test]

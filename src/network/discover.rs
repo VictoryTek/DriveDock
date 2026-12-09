@@ -17,7 +17,8 @@ use gio::prelude::*;
 use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
-use crate::network::mount::{is_persisted, slugify};
+use crate::network::mount::is_persisted;
+use crate::share_name::slugify;
 
 /// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
