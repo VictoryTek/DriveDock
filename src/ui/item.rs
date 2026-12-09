@@ -4,10 +4,8 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
-use crate::dock;
 use crate::network::{self, Credentials, NetworkShare};
 use crate::system::{self, MountedDrive};
-use crate::udisks::Udisks;
 
 #[derive(Clone)]
 pub enum Item {
@@ -128,12 +126,9 @@ impl Item {
     pub async fn dock(&self, parent: Option<&gtk::Window>) -> Outcome {
         let (target, result) = match self {
             Item::Drive(drive) => {
-                let result = async {
-                    let (udisks, object) = block_object(drive).await?;
-                    let dir = udisks.mount(&object).await?;
-                    anyhow::Ok(format!("Docked {} at {dir}", drive.device))
-                }
-                .await;
+                let result = system::mount_drive(drive)
+                    .await
+                    .map(|dir| format!("Docked {} at {dir}", drive.device));
                 (&drive.device, result)
             }
             Item::Share(share) => {
@@ -158,7 +153,7 @@ impl Item {
         let status = format_args!("Failed to undock {}", self.noun());
         match self {
             Item::Drive(drive) => {
-                system::unmount_drive(dir, &drive.device, drive.uuid.as_deref())
+                system::unmount_drive(drive, dir)
                     .await
                     .map(|()| format!("Undocked {}", dir.display()))
                     .map_err(|e| {
@@ -179,19 +174,7 @@ impl Item {
             Item::Drive(drive) => {
                 // The fstab entry needs a mount point.
                 let dir = drive.mount_point.as_ref()?;
-                async {
-                    let (udisks, object) = block_object(drive).await?;
-                    dock::set_permanent_dock(
-                        &udisks,
-                        &object,
-                        &dir.display().to_string(),
-                        &drive.fs_type,
-                        "defaults",
-                        enable,
-                    )
-                    .await
-                }
-                .await
+                system::set_permanent(drive, dir, enable).await
             }
             Item::Share(share) => {
                 let creds = credentials(share, enable, parent).await?;
@@ -206,15 +189,6 @@ impl Item {
             )
         }))
     }
-}
-
-/// The UDisks2 object of `drive`, and the connection it was found on.
-async fn block_object(drive: &MountedDrive) -> anyhow::Result<(Udisks, udisks2::Object)> {
-    let udisks = Udisks::new().await?;
-    let object = udisks
-        .find_block_object(&drive.device, drive.uuid.as_deref())
-        .await?;
-    Ok((udisks, object))
 }
 
 /// The credentials to mount or persist `share` with: asked for, over `parent`, only

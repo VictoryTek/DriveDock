@@ -186,7 +186,7 @@ async fn query_fs_stats(root: &gio::File) -> (Option<u64>, Option<u64>) {
 /// Check if a mount point is a critical system mount that must never be unmounted.
 ///
 /// Used both here (to gate the "Dock/Undock" and "permanently dock" UI affordances)
-/// and in `crate::system::unmount`.
+/// and in `crate::system::mount`.
 pub fn is_critical_mount(mount_point: &std::path::Path) -> bool {
     let critical_paths = [
         "/",

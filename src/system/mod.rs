@@ -1,6 +1,6 @@
 pub mod local;
-pub mod unmount;
+pub mod mount;
 
 // Re-export main types
 pub use local::{list_local_drives, MountedDrive};
-pub use unmount::unmount_drive;
+pub use mount::{mount_drive, set_permanent, unmount_drive};

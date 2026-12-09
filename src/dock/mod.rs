@@ -3,8 +3,6 @@ pub mod nixos;
 
 use std::path::Path;
 
-use crate::udisks::Udisks;
-
 /// Detected host OS, relevant to "permanently dock" persistence semantics (NixOS regenerates `/etc/fstab` wholesale on every
 /// `nixos-rebuild`, so a UDisks2 fstab write alone does not survive it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +20,7 @@ pub fn detect_os() -> Os {
     }
 }
 
-/// Result of toggling "permanently dock" on a local drive - carries an OS-specific
+/// Result of toggling "permanently dock" - carries an OS-specific
 /// status message for display in the UI's Status section.
 pub struct DockResult {
     pub message: String,
@@ -50,35 +48,6 @@ pub fn status_message(
             "\"{mount_point}\" will no longer mount automatically at boot (fstab entry removed)."
         ),
     }
-}
-
-/// Toggle "permanently dock" for a local block device.
-///
-/// On both OSes this performs the UDisks2 `AddConfigurationItem`/
-/// `RemoveConfigurationItem` fstab write, which survives a plain reboot. On NixOS,
-/// enabling additionally returns guidance for making the mount durable across a
-/// future `nixos-rebuild` (a materially different, weaker guarantee than on
-/// non-NixOS - this asymmetry is surfaced in the returned message).
-pub async fn set_permanent_dock(
-    udisks: &Udisks,
-    object: &udisks2::Object,
-    mount_point: &str,
-    fs_type: &str,
-    options: &str,
-    enable: bool,
-) -> anyhow::Result<DockResult> {
-    if enable {
-        fstab::add_entry(udisks, object, mount_point, fs_type, options).await?;
-    } else {
-        fstab::remove_entry(udisks, object).await?;
-    }
-
-    let uuid = udisks.uuid_for(object).await;
-    let message = status_message(detect_os(), enable, mount_point, || {
-        nixos::config_snippet_message(mount_point, fs_type, options, uuid.as_deref())
-    });
-
-    Ok(DockResult { message })
 }
 
 #[cfg(test)]
