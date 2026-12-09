@@ -85,7 +85,11 @@ fn permanent_mount_point(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect::<String>()
         .to_ascii_lowercase();
-    let base = if label.is_empty() { uuid.clone() } else { label };
+    let base = if label.chars().any(|c| c.is_ascii_alphanumeric()) {
+        label
+    } else {
+        uuid.clone()
+    };
     if base.is_empty() {
         return None;
     }
@@ -179,7 +183,7 @@ mod tests {
 
     #[test]
     fn test_permanent_mount_point_falls_back_to_uuid() {
-        for name in ["", "Фото"] {
+        for name in ["", "Фото", "--", "_"] {
             assert_eq!(
                 permanent_mount_point(name, "AB-12", "", None, &|_| false).as_deref(),
                 Some("/mnt/ab-12")
