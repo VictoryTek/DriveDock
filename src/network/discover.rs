@@ -18,7 +18,6 @@ use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
 use crate::network::mount::is_persisted;
-use crate::share_name::slugify;
 
 /// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
@@ -187,8 +186,7 @@ pub(crate) fn is_network_uri(uri: &str) -> bool {
 }
 
 /// The share at an address the user typed, such as `smb://nas.local/media`, named after
-/// the last part of its path, as discovery names shares ("<part> on <host>" if that part
-/// cannot name a mount point). The error is shown to the user.
+/// the last part of its path. The error is shown to the user.
 pub fn share_from_address(address: &str) -> Result<NetworkShare, &'static str> {
     const EXPECTED: &str = "Enter an address such as smb://server/share or nfs://server/export";
     let (scheme, rest) = address.trim().split_once("://").ok_or(EXPECTED)?;
@@ -218,11 +216,7 @@ pub fn share_from_address(address: &str) -> Result<NetworkShare, &'static str> {
     if mount_source_from_uri(&uri).is_none() {
         return Err(EXPECTED);
     }
-    let mut display_name = percent_decode(last).ok_or(EXPECTED)?;
-    // The mount point is named from the ASCII letters and digits alone.
-    if slugify(&display_name).is_empty() {
-        display_name = format!("{display_name} on {host}");
-    }
+    let display_name = percent_decode(last).ok_or(EXPECTED)?;
 
     Ok(NetworkShare {
         display_name,
@@ -296,7 +290,7 @@ mod tests {
             ("smb://nas/My Share", "smb://nas/My Share", "My Share", "SMB"),
             ("nfs://[fe80::1]/srv", "nfs://[fe80::1]/srv", "srv", "NFS"),
             // No ASCII letter or digit to name a mount point after.
-            ("smb://nas/Фото", "smb://nas/Фото", "Фото on nas", "SMB"),
+            ("smb://nas/Фото", "smb://nas/Фото", "Фото", "SMB"),
         ];
         for (typed, uri, name, protocol) in cases {
             let share = share_from_address(typed).unwrap();
