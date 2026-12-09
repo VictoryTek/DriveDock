@@ -8,16 +8,17 @@
 //! `crate::network::mount`, which performs real kernel `cifs`/`nfs` mounts via the
 //! privileged helper). `NetworkShare.mount_point` is therefore no longer sourced from
 //! `gio::VolumeMonitor::mounts()` (that only reflects GVfs/FUSE mounts, which we no
-//! longer create) - instead it is computed by parsing `/proc/mounts` for `cifs`/
-//! `cifs2`/`nfs`/`nfs4` fstype rows matching the share's `//host/share` (SMB) or
-//! `host:/export` (NFS) source string.
+//! longer create) - instead it is computed by parsing `/proc/mounts` for network
+//! mounts matching the share's `//host/share` (SMB) or `host:/export` (NFS) source
+//! string.
 
 use anyhow::Result;
 use gio::prelude::*;
 use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
-use crate::network::mount::{is_persisted, slugify};
+use crate::network::mount::is_persisted;
+use crate::share_name::slugify;
 
 /// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
@@ -264,8 +265,7 @@ fn percent_decode(segment: &str) -> Option<String> {
     (!decoded.contains('\0')).then_some(decoded)
 }
 
-/// Where `uri` has a real kernel `cifs`/`cifs2`/`nfs`/`nfs4` mount, per a
-/// `/proc/mounts` snapshot.
+/// Where `uri` has a real kernel network mount, per a `/proc/mounts` snapshot.
 pub(crate) fn network_mount_point(proc_mounts: &str, uri: &str) -> Option<PathBuf> {
     let source = mount_source_from_uri(uri)?;
     network_mounts(proc_mounts)

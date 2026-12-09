@@ -1,6 +1,7 @@
 mod dock;
 mod mount_table;
 mod network;
+mod share_name;
 mod system;
 mod udisks;
 mod ui;

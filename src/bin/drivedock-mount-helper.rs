@@ -21,7 +21,7 @@
 //!   `# drivedock:<slug>`-tagged line.
 //! - `unpersist`: inverse of `persist`; also deletes the credentials file.
 //!
-//! All decision logic (slug sanitization, fstab line generation/matching, the
+//! All decision logic (fstab line generation/matching, the
 //! `/proc/mounts` idempotency check) is implemented as pure functions, unit-tested
 //! below, as is the locked rewrite (against temporary files). The privileged I/O
 //! itself (mkdir, file writes as root, `mount(2)` via `mount.cifs`/`mount.nfs`)
@@ -30,9 +30,12 @@
 
 #[path = "../mount_table.rs"]
 mod mount_table;
+#[path = "../share_name.rs"]
+mod share_name;
 
 use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
+use share_name::slugify;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
@@ -403,15 +406,6 @@ fn rewrite_locked(
 // Pure, unit-tested logic
 // ---------------------------------------------------------------------------
 
-/// Sanitize an arbitrary share name into a filesystem/fstab-tag-safe slug:
-/// lowercase ASCII alphanumerics, `-`, and `_` only; everything else is dropped.
-fn slugify(name: &str) -> String {
-    name.chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
-}
-
 /// Check the request fields before any subcommand acts on them (`share_name` is
 /// reduced by `slugify` instead). All fields are untrusted: they end up in `/etc/fstab`, the credentials file, or the argv of a
 /// root-executed mount binary.
@@ -543,15 +537,14 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `/proc/mounts` contents and check whether `mount_point` is currently
-/// mounted with a `cifs`/`cifs2`/`nfs`/`nfs4` filesystem whose source matches
-/// `source`.
+/// Parse `/proc/mounts` contents and check whether `mount_point` is currently a
+/// network mount whose source matches `source`.
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
     network_mounts(proc_mounts)
         .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
 }
 
-/// Whether any `cifs`/`nfs` share is mounted at `mount_point`.
+/// Whether any network share is mounted at `mount_point`.
 fn has_network_mount(proc_mounts: &str, mount_point: &str) -> bool {
     network_mounts(proc_mounts).any(|(_, mount_dir)| mount_dir == mount_point)
 }
@@ -670,13 +663,6 @@ fn strip_tagged_line(fstab_contents: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_slugify_basic() {
-        assert_eq!(slugify("media-fileserver"), "media-fileserver");
-        assert_eq!(slugify("Media Fileserver!"), "mediafileserver");
-        assert_eq!(slugify("../etc/passwd"), "etcpasswd");
-    }
 
     #[test]
     fn test_validate_mount_point_accepts_direct_child() {
