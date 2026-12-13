@@ -49,9 +49,8 @@ rustPlatform.buildRustPackage {
   # `cargo`'s default buildRustPackage install phase installs every [[bin]] target
   # (both `drivedock` and `drivedock-mount-helper`) into $out/bin. The helper must
   # never live there - it's meant to be run only as root via `pkexec`, never
-  # directly/unprivileged-usefully - so move it out to $out/libexec/drivedock/
-  # before wrapGAppsHook4's fixupPhase gets a chance to wrap it (it has no GTK deps
-  # to wrap, and wrapping is intentionally GUI-binary-only).
+  # directly/unprivileged-usefully - so postInstall moves it out to
+  # $out/libexec/drivedock/.
   #
   # The Polkit `.policy` template's `@HELPER_PATH@` placeholder must be substituted
   # with the helper's actual (build-time-known, since Nix store paths are
@@ -77,6 +76,16 @@ rustPlatform.buildRustPackage {
       data/io.github.victorytek.DriveDock.desktop
     install -Dm444 -t $out/share/icons/hicolor/512x512/apps \
       data/icons/hicolor/512x512/apps/io.github.victorytek.DriveDock.png
+  '';
+
+  # wrapGAppsHook4 wraps executables in libexec/ as well as bin/, and pkexec would then
+  # run the GApps environment wrapper as root before the helper (which has no GTK
+  # deps). So automatic wrapping is off, and only the GUI binary is wrapped, in
+  # preFixup, with the arguments the hook collected.
+  dontWrapGApps = true;
+
+  preFixup = ''
+    wrapGApp "$out/bin/drivedock"
   '';
 
   meta = with lib; {
