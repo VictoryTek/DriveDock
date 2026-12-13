@@ -19,9 +19,11 @@ pub fn share_option_checks(
     protocol: &str,
     chosen: &Rc<Cell<ShareOptions>>,
 ) -> Vec<gtk::CheckButton> {
-    let check = |label: &str, tooltip: &str, set: fn(&mut ShareOptions, bool)| {
+    let check = |label: &str, tooltip: &str, set: fn(&mut ShareOptions, bool),
+                 initial: fn(ShareOptions) -> bool| {
         let check = gtk::CheckButton::builder()
             .label(label)
+            .active(initial(chosen.get()))
             .tooltip_text(tooltip)
             .valign(gtk::Align::Center)
             .build();
@@ -33,9 +35,9 @@ pub fn share_option_checks(
         });
         check
     };
-    let mut checks = vec![check("Read-only", READ_ONLY_TIP, |o, v| o.read_only = v)];
+    let mut checks = vec![check("Read-only", READ_ONLY_TIP, |o, v| o.read_only = v, |o| o.read_only)];
     if ShareOptions::offers_as_me(if protocol == "SMB" { "cifs" } else { "" }) {
-        checks.push(check("As my user", AS_ME_TIP, |o, v| o.as_me = v));
+        checks.push(check("As my user", AS_ME_TIP, |o, v| o.as_me = v, |o| o.as_me));
     }
     checks
 }

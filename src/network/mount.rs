@@ -78,9 +78,9 @@ impl ShareOptions {
     }
 
     /// The options of `mount_point` as mounted now, or none if it cannot be read.
-    fn of_mounted(mount_point: &str) -> Self {
-        let proc_mounts = read_proc_mounts().unwrap_or_default();
-        Self::from_proc_mounts(&proc_mounts, mount_point, current_ids().0)
+    fn of_mounted(mount_point: &str) -> Result<Self> {
+        let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
+        Ok(Self::from_proc_mounts(&proc_mounts, mount_point, current_ids().0))
     }
 }
 
@@ -411,8 +411,8 @@ pub async fn set_persistent(
 
     // A docked share keeps the options it is mounted with; an undocked one takes the
     // ones chosen.
-    let chosen = match share.mount_point {
-        Some(_) => ShareOptions::of_mounted(&mount_point),
+    let chosen = match &share.mount_point {
+        Some(dir) => ShareOptions::of_mounted(&dir.display().to_string())?,
         None => chosen,
     };
     let (uid, gid) = current_ids();

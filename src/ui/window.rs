@@ -29,6 +29,18 @@ pub struct Window {
     pub window: adw::ApplicationWindow,
 }
 
+thread_local! {
+    /// The options ticked on each share row, by row key. Rows are rebuilt on every
+    /// refresh, so the choice lives here rather than in the row.
+    static CHOSEN: RefCell<std::collections::HashMap<String, Rc<Cell<network::ShareOptions>>>> =
+        RefCell::default();
+}
+
+/// The options ticked for the row `key`, shared by every rebuild of that row.
+fn chosen_options(key: &str) -> Rc<Cell<network::ShareOptions>> {
+    CHOSEN.with(|all| all.borrow_mut().entry(key.to_string()).or_default().clone())
+}
+
 /// Call `on_toggle` when a "permanently dock" box is ticked or unticked, handing it
 /// a `revert` that puts the box back if the operation fails.
 fn connect_permanent_toggle(
@@ -390,7 +402,7 @@ impl Window {
             row.add_suffix(&Self::usage_bar(total, used));
         }
 
-        let chosen = Rc::new(Cell::new(network::ShareOptions::default()));
+        let chosen = chosen_options(&item.key());
         row.add_suffix(&Self::permanent_check(&item, &refresher, &status, chosen.clone()));
 
         let state = item.state();
@@ -583,6 +595,13 @@ impl Window {
 mod tests {
     use super::*;
     use crate::ui::item::fixtures::{drive, share};
+
+    #[test]
+    fn test_chosen_options_survive_a_row_rebuild() {
+        chosen_options("share:a").set(network::ShareOptions { read_only: true, as_me: false });
+        assert!(chosen_options("share:a").get().read_only);
+        assert!(!chosen_options("share:b").get().read_only);
+    }
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
