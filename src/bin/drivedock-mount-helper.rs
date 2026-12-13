@@ -113,6 +113,11 @@ fn run() -> Result<(), String> {
         return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
+    if subcommand != "unmount" {
+        // An unmount may name a share docked under another name (see
+        // `mount_point_credentials`); every other subcommand derives files from the slug.
+        check_mount_point_matches_slug(&request.mount_point, &slug)?;
+    }
     let _operation = lock_exclusive(Path::new(OPERATION_LOCK_PATH))?;
 
     if matches!(subcommand.as_str(), "mount" | "persist") {
@@ -495,6 +500,17 @@ fn validate_request(request: &Request) -> Result<(), String> {
     Ok(())
 }
 
+/// Require `mount_point` to be `/mnt/<slug>`, so the mount directory, credentials file
+/// and fstab tag all name the same share.
+fn check_mount_point_matches_slug(mount_point: &str, slug: &str) -> Result<(), String> {
+    let expected = format!("{MOUNT_BASE}/{slug}");
+    if mount_point == expected {
+        Ok(())
+    } else {
+        Err(format!("mount_point must be {expected} for this share_name, not {mount_point}"))
+    }
+}
+
 /// Refuse a request whose slug, mount point or fstab tag another source already uses:
 /// it would replace that share's mount, credentials file or fstab entry.
 fn check_slug_free(
@@ -752,6 +768,13 @@ fn strip_tagged_line(fstab_contents: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mount_point_must_match_slug() {
+        assert!(check_mount_point_matches_slug("/mnt/media", "media").is_ok());
+        assert!(check_mount_point_matches_slug("/mnt/other", "media").is_err());
+        assert!(check_mount_point_matches_slug("/mnt/Media", "media").is_err());
+    }
 
     #[test]
     fn test_validate_mount_point_accepts_direct_child() {
