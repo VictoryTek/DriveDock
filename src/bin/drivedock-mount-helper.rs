@@ -155,7 +155,12 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     // without any credentials option would prompt for a root password instead of
     // going anonymous), so a later boot mount from fstab keeps working.
     let saved_path = credentials_path(slug);
-    let action = persist_credentials_action(request, saved_path.exists());
+    // No credentials in the request (every NFS mount) never uses a credentials file.
+    let action = if has_credentials(request) {
+        persist_credentials_action(request, saved_path.exists())
+    } else {
+        CredentialsAction::Omit
+    };
     let cred_path = (action != CredentialsAction::Omit).then_some(saved_path);
     let write = action == CredentialsAction::Write;
     mount_share(request, cred_path.as_deref(), write).map_err(|error| {
