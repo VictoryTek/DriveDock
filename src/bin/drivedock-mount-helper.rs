@@ -228,11 +228,22 @@ fn mount_share(request: &Request, cred_path: Option<&Path>, write: bool) -> Resu
         return Err(format!(
             "mount failed (exit {:?}): {}",
             output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            failure_output(&output)
         ));
     }
 
     Ok(())
+}
+
+/// A failed command's stderr and stdout (each trimmed, empty ones dropped),
+/// joined; some tools write their diagnostics to stdout.
+fn failure_output(output: &std::process::Output) -> String {
+    [&output.stderr, &output.stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn credentials_path(slug: &str) -> PathBuf {
@@ -340,7 +351,7 @@ fn unmount_share(request: &Request) -> Result<(), String> {
         return Err(format!(
             "umount failed (exit {:?}): {}",
             output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            failure_output(&output)
         ));
     }
     Ok(())
@@ -752,6 +763,18 @@ fn strip_tagged_line(fstab_contents: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_failure_output_joins_stderr_and_stdout() {
+        let out = |stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: Default::default(),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert_eq!(failure_output(&out(b"out\n", b"err\n")), "err\nout");
+        assert_eq!(failure_output(&out(b"out\n", b"")), "out");
+        assert_eq!(failure_output(&out(b"", b"")), "");
+    }
 
     #[test]
     fn test_validate_mount_point_accepts_direct_child() {

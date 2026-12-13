@@ -212,8 +212,8 @@ fn helper_path() -> Result<PathBuf> {
 }
 
 /// Run `argv`, feed it `stdin`, and wait for it to exit. Returns the exit code
-/// (`None` if killed by a signal) and stderr.
-async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<u8>)> {
+/// (`None` if killed by a signal), stdout and stderr.
+async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
     let child = gio::Subprocess::newv(
         argv,
         gio::SubprocessFlags::STDIN_PIPE
@@ -221,12 +221,27 @@ async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<
             | gio::SubprocessFlags::STDERR_PIPE,
     )?;
 
-    let (_stdout, stderr) = child
+    let (stdout, stderr) = child
         .communicate_future(Some(&glib::Bytes::from_owned(stdin)))
         .await?;
 
     let code = child.has_exited().then(|| child.exit_status());
-    Ok((code, stderr.map(|b| b.to_vec()).unwrap_or_default()))
+    Ok((
+        code,
+        stdout.map(|b| b.to_vec()).unwrap_or_default(),
+        stderr.map(|b| b.to_vec()).unwrap_or_default(),
+    ))
+}
+
+/// Join a failed command's stderr and stdout (each trimmed, empty ones dropped)
+/// into one message; some tools write their diagnostics to stdout.
+fn failure_output(stdout: &[u8], stderr: &[u8]) -> String {
+    [stderr, stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Spawn `pkexec <helper> <subcommand>`, write `request` as JSON to its stdin, and
@@ -240,14 +255,14 @@ async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> 
         helper.as_os_str(),
         OsStr::new(subcommand),
     ];
-    let (code, stderr) = run_piped(&argv, payload)
+    let (code, stdout, stderr) = run_piped(&argv, payload)
         .await
         .with_context(|| format!("failed to run pkexec {}", helper.display()))?;
 
     if code != Some(0) {
         return Err(anyhow!(
             "drivedock-mount-helper {subcommand} failed (exit {code:?}): {}",
-            String::from_utf8_lossy(&stderr).trim()
+            failure_output(&stdout, &stderr)
         ));
     }
 
@@ -468,7 +483,7 @@ mod tests {
 
     #[test]
     fn test_run_piped_feeds_stdin_and_reports_failure() {
-        let (code, stderr) = glib::MainContext::new()
+        let (code, _, stderr) = glib::MainContext::new()
             .block_on(run_piped(&sh("cat >&2; exit 3"), b"request".to_vec()))
             .unwrap();
 
@@ -477,8 +492,26 @@ mod tests {
     }
 
     #[test]
+    fn test_run_piped_captures_stdout() {
+        let (_, stdout, stderr) = glib::MainContext::new()
+            .block_on(run_piped(&sh("echo out; echo err >&2; exit 1"), Vec::new()))
+            .unwrap();
+
+        assert_eq!(stdout, b"out\n");
+        assert_eq!(stderr, b"err\n");
+    }
+
+    #[test]
+    fn test_failure_output_joins_stderr_and_stdout() {
+        assert_eq!(failure_output(b"out\n", b"err\n"), "err\nout");
+        assert_eq!(failure_output(b"out\n", b""), "out");
+        assert_eq!(failure_output(b"", b" err "), "err");
+        assert_eq!(failure_output(b"", b""), "");
+    }
+
+    #[test]
     fn test_run_piped_reports_no_exit_code_when_signalled() {
-        let (code, _) = glib::MainContext::new()
+        let (code, _, _) = glib::MainContext::new()
             .block_on(run_piped(&sh("kill -KILL $$"), Vec::new()))
             .unwrap();
 
