@@ -315,8 +315,11 @@ impl Window {
     ) {
         let mut network: Vec<gtk::Widget> = Vec::new();
         match network::scan_network_shares(typed).await {
-            Ok(shares) => {
-                for share in shares {
+            Ok(scan) => {
+                if !scan.problems.is_empty() {
+                    status.set_error(&scan.problems.join("\n"));
+                }
+                for share in scan.shares {
                     let item = Item::Share(share);
                     let row = Self::create_row(item, refresher.clone(), status.clone());
                     network.push(row.upcast());
