@@ -11,12 +11,16 @@
 //! (`crate::network::mount`), because UDisks2's `Filesystem` interface only applies to
 //! local block devices.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use udisks2::block::BlockProxy;
 use udisks2::zbus::zvariant::{OwnedValue, Value};
 use udisks2::{Client, Object};
+
+use crate::system::local::is_critical_mount;
+
+type FstabItem = (String, HashMap<String, OwnedValue>);
 
 /// A thin wrapper around `udisks2::Client`.
 pub struct Udisks {
@@ -137,29 +141,39 @@ impl Udisks {
             .map_err(|e| anyhow!("Failed to add fstab entry: {e}"))
     }
 
-    /// Remove this block device's `fstab` configuration item (inverse of
-    /// `add_fstab_entry`), un-toggling "permanently dock".
+    /// Remove every non-system `fstab` configuration item of this block device
+    /// (inverse of `add_fstab_entry`), un-toggling "permanently dock".
+    ///
+    /// Items whose mount point is a critical system mount stay; if any do, this
+    /// removes the rest and then returns an error saying so.
     pub async fn remove_fstab_entry(&self, object: &Object) -> Result<()> {
         let block = object
             .block()
             .await
             .map_err(|e| anyhow!("Not a block device: {e}"))?;
 
-        let Some((item_type, details)) = fstab_items(&block).await?.into_iter().next() else {
-            // Nothing to remove.
-            return Ok(());
-        };
+        let (removable, kept) = split_removable(fstab_items(&block).await?);
 
-        let details_ref: HashMap<&str, Value> = details
-            .iter()
-            .map(|(k, v)| (k.as_str(), Value::from(v.clone())))
-            .collect();
-        let item = (item_type.as_str(), details_ref);
+        for (item_type, details) in &removable {
+            let details_ref: HashMap<&str, Value> = details
+                .iter()
+                .map(|(k, v)| (k.as_str(), Value::from(v.clone())))
+                .collect();
+            let item = (item_type.as_str(), details_ref);
+            block
+                .remove_configuration_item(&item, HashMap::new())
+                .await
+                .map_err(|e| anyhow!("Failed to remove fstab entry: {e}"))?;
+        }
 
-        block
-            .remove_configuration_item(&item, HashMap::new())
-            .await
-            .map_err(|e| anyhow!("Failed to remove fstab entry: {e}"))
+        if !kept.is_empty() {
+            let dirs: Vec<String> = kept.iter().map(|d| d.display().to_string()).collect();
+            bail!(
+                "Kept the fstab entry for system mount {}; only the other entries were removed",
+                dirs.join(", ")
+            );
+        }
+        Ok(())
     }
 
     /// The mount point of each of this block device's `fstab` configuration items.
@@ -171,13 +185,7 @@ impl Udisks {
         Ok(fstab_items(&block)
             .await?
             .into_iter()
-            .map(|(_, mut details)| {
-                let dir = details
-                    .remove("dir")
-                    .and_then(|value| Vec::<u8>::try_from(value).ok())
-                    .unwrap_or_default();
-                PathBuf::from(bytes_to_str(&dir))
-            })
+            .map(|(_, details)| item_dir(&details))
             .collect())
     }
 
@@ -196,9 +204,7 @@ impl Udisks {
 }
 
 /// This block device's `fstab` configuration items.
-async fn fstab_items(
-    block: &BlockProxy<'_>,
-) -> Result<Vec<(String, HashMap<String, OwnedValue>)>> {
+async fn fstab_items(block: &BlockProxy<'_>) -> Result<Vec<FstabItem>> {
     let configuration = block
         .configuration()
         .await
@@ -207,6 +213,30 @@ async fn fstab_items(
         .into_iter()
         .filter(|(ty, _)| ty == "fstab")
         .collect())
+}
+
+/// The `dir` (mount point) of an fstab item, empty if missing.
+fn item_dir(details: &HashMap<String, OwnedValue>) -> PathBuf {
+    let dir = details
+        .get("dir")
+        .and_then(|value| Vec::<u8>::try_from(value.clone()).ok())
+        .unwrap_or_default();
+    PathBuf::from(bytes_to_str(&dir))
+}
+
+/// Split items into those safe to remove and the mount points of system ones to keep.
+fn split_removable(items: Vec<FstabItem>) -> (Vec<FstabItem>, Vec<PathBuf>) {
+    let mut removable = Vec::new();
+    let mut kept = Vec::new();
+    for item in items {
+        let dir = item_dir(&item.1);
+        if is_critical_mount(&dir) {
+            kept.push(dir);
+        } else {
+            removable.push(item);
+        }
+    }
+    (removable, kept)
 }
 
 fn str_to_bytes(s: &str) -> Vec<u8> {
@@ -218,4 +248,30 @@ fn str_to_bytes(s: &str) -> Vec<u8> {
 fn bytes_to_str(bytes: &[u8]) -> String {
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     String::from_utf8_lossy(trimmed).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(dir: &str) -> FstabItem {
+        let mut details = HashMap::new();
+        let value = Value::from(str_to_bytes(dir));
+        details.insert("dir".to_string(), value.try_to_owned().unwrap());
+        ("fstab".to_string(), details)
+    }
+
+    #[test]
+    fn test_split_removable_takes_every_non_system_item() {
+        let (removable, kept) = split_removable(vec![item("/mnt/a"), item("/mnt/b")]);
+        assert_eq!(removable.len(), 2);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn test_split_removable_keeps_system_mounts() {
+        let (removable, kept) = split_removable(vec![item("/mnt/a"), item("/home"), item("/mnt/b")]);
+        assert_eq!(removable.len(), 2);
+        assert_eq!(kept, vec![PathBuf::from("/home")]);
+    }
 }
