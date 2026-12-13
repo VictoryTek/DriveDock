@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
-use crate::share_name::{name_hash, slugify, source_using_slug};
+use crate::share_name::{name_hash, slugify, same_source, source_using_slug};
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
@@ -72,7 +72,7 @@ fn tagged_slug(fstab: &str, source: &str) -> Option<String> {
     fstab.lines().map(str::trim).find_map(|line| {
         let (entry, slug) = line.split_once("# drivedock:")?;
         let field = entry.split_ascii_whitespace().next()?;
-        (!line.starts_with('#') && field.replace("\\040", " ") == source).then(|| slug.to_string())
+        (!line.starts_with('#') && same_source(&field.replace("\\040", " "), source)).then(|| slug.to_string())
     })
 }
 
@@ -529,6 +529,12 @@ mod tests {
 
     fn share(address: &str) -> NetworkShare {
         crate::network::share_from_address(address).unwrap()
+    }
+
+    #[test]
+    fn test_is_persisted_ignores_host_case() {
+        let fstab = "//fileserver/tv /mnt/tv cifs _netdev 0 0  # drivedock:tv\n";
+        assert!(is_persisted(fstab, &share("smb://FileServer/TV")));
     }
 
     #[test]
