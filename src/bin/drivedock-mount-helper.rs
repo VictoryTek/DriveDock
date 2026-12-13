@@ -390,7 +390,13 @@ fn cmd_unpersist(_request: &Request, slug: &str) -> Result<(), String> {
 }
 
 /// Run `transform` over `/etc/fstab` and replace the file with the result.
+///
+/// A symlinked `/etc/fstab` (NixOS: into the read-only `/etc/static`) is left alone:
+/// replacing it would drop the link, and the next activation restores the generated file.
 fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), String> {
+    if is_symlink(Path::new(FSTAB_PATH)) {
+        return Ok(());
+    }
     rewrite_locked(Path::new(FSTAB_PATH), Path::new(FSTAB_LOCK_PATH), transform)
 }
 
@@ -432,6 +438,10 @@ fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
     }
 }
 
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn rewrite_locked(
     path: &Path,
     lock_path: &Path,
@@ -440,6 +450,9 @@ fn rewrite_locked(
     let shown = path.display();
     let _lock = lock_exclusive(lock_path)?;
 
+    if is_symlink(path) {
+        return Err(format!("{shown} is a symlink; refusing to replace it"));
+    }
     let contents = read_or_empty(path)?;
     let updated = transform(&contents);
 
@@ -1333,6 +1346,21 @@ mod tests {
         rewrite_locked(&fstab, &lock, |old| format!("{old}new\n")).unwrap();
 
         assert_eq!(fs::metadata(&fstab).unwrap().permissions().mode() & 0o7777, 0o640);
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_rewrite_refuses_a_symlink() {
+        let (fstab, lock) = fstab_fixture("symlink");
+        let target = fstab.with_file_name("static-fstab");
+        fs::write(&target, "generated\n").unwrap();
+        std::os::unix::fs::symlink(&target, &fstab).unwrap();
+
+        let result = rewrite_locked(&fstab, &lock, |old| format!("{old}new\n"));
+
+        assert!(result.is_err());
+        assert!(is_symlink(&fstab));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "generated\n");
         fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 }
