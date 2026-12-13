@@ -11,7 +11,7 @@
 //!
 //! Subcommands:
 //! - `mount`: mkdir -p the mount point, write a 0600 root:root credentials file if
-//!   credentials are present (blank ones leave a saved file alone and mount without it), then
+//!   credentials are present (blank ones keep a saved file and mount with it), then
 //!   `mount.cifs`/`mount.nfs` (idempotent: no-op if already mounted per `/proc/mounts`).
 //!   A failed mount deletes a credentials file it wrote, unless `/etc/fstab` uses it.
 //! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted), then
@@ -151,14 +151,18 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     fs::create_dir_all(mount_point)
         .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
 
-    // Blank credentials mount as entered (no credentials option) and leave a saved
-    // file alone, so a later boot mount from fstab keeps working.
+    // Blank credentials leave a saved file alone and mount with it (mount.cifs
+    // without any credentials option would prompt for a root password instead of
+    // going anonymous), so a later boot mount from fstab keeps working.
     let saved_path = credentials_path(slug);
-    let write = persist_credentials_action(request, saved_path.exists()) == CredentialsAction::Write;
-    let cred_path = write.then_some(saved_path);
-    mount_share(request, cred_path.as_deref()).map_err(|error| {
+    let action = persist_credentials_action(request, saved_path.exists());
+    let cred_path = (action != CredentialsAction::Omit).then_some(saved_path);
+    let write = action == CredentialsAction::Write;
+    mount_share(request, cred_path.as_deref(), write).map_err(|error| {
+        // Only a file written by this request is cleaned up; a saved one stays.
         let cleanup = cred_path
             .as_deref()
+            .filter(|_| write)
             .map_or(Ok(()), |path| remove_unused_credentials(Path::new(FSTAB_PATH), path));
         match cleanup {
             Ok(()) => error,
@@ -171,9 +175,10 @@ fn proc_mounts() -> Result<String, String> {
     read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))
 }
 
-/// Write the credentials file at `cred_path`, if any, and mount the share with it.
-fn mount_share(request: &Request, cred_path: Option<&Path>) -> Result<(), String> {
-    if let Some(cred_path) = cred_path {
+/// Mount the share with the credentials file at `cred_path`, if any, writing it first
+/// when `write` is set (otherwise the saved file is used as is).
+fn mount_share(request: &Request, cred_path: Option<&Path>, write: bool) -> Result<(), String> {
+    if let (Some(cred_path), true) = (cred_path, write) {
         write_credentials_file(request, cred_path)?;
     }
 
@@ -623,7 +628,7 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// What `persist` does about the share's credentials file.
+/// What `mount` and `persist` do about the share's credentials file.
 #[derive(Debug, PartialEq, Eq)]
 enum CredentialsAction {
     Write,
