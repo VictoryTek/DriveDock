@@ -144,8 +144,8 @@ impl Udisks {
     /// Remove every non-system `fstab` configuration item of this block device
     /// (inverse of `add_fstab_entry`), un-toggling "permanently dock".
     ///
-    /// Items whose mount point is a critical system mount stay; if any do, this
-    /// removes the rest and then returns an error saying so.
+    /// If any item's mount point is a critical system mount, nothing is removed
+    /// and an error is returned.
     pub async fn remove_fstab_entry(&self, object: &Object) -> Result<()> {
         let block = object
             .block()
@@ -153,6 +153,15 @@ impl Udisks {
             .map_err(|e| anyhow!("Not a block device: {e}"))?;
 
         let (removable, kept) = split_removable(fstab_items(&block).await?);
+        // Refuse up front: removing only part of the device's entries would be a
+        // silent, partial change to /etc/fstab.
+        if !kept.is_empty() {
+            let dirs: Vec<String> = kept.iter().map(|d| d.display().to_string()).collect();
+            bail!(
+                "Not removing fstab entries: system mount {} stays",
+                dirs.join(", ")
+            );
+        }
 
         for (item_type, details) in &removable {
             let details_ref: HashMap<&str, Value> = details
@@ -163,15 +172,12 @@ impl Udisks {
             block
                 .remove_configuration_item(&item, HashMap::new())
                 .await
-                .map_err(|e| anyhow!("Failed to remove fstab entry: {e}"))?;
-        }
-
-        if !kept.is_empty() {
-            let dirs: Vec<String> = kept.iter().map(|d| d.display().to_string()).collect();
-            bail!(
-                "Kept the fstab entry for system mount {}; only the other entries were removed",
-                dirs.join(", ")
-            );
+                .map_err(|e| {
+                    anyhow!(
+                        "Failed to remove fstab entry for {}: {e}",
+                        item_dir(details).display()
+                    )
+                })?;
         }
         Ok(())
     }
