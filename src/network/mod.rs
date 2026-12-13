@@ -8,5 +8,5 @@ pub use discover::{scan_network_shares, share_from_address, NetworkShare};
 #[allow(unused_imports)]
 pub use mount::{
     collect_credentials, connect_check, credentials_for, mount_share, set_persistent,
-    unmount_share, Connect, Credentials,
+    unmount_share, Connect, Credentials, ShareOptions,
 };

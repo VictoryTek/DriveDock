@@ -53,6 +53,7 @@ pub fn network_config_snippet_message(
     source: &str,
     fs_type: &str,
     credentials_path: Option<&str>,
+    options: &str,
 ) -> String {
     // The share name comes from the server, so keep it from ending the Nix string or
     // starting an interpolation. The other values are built by DriveDock.
@@ -63,11 +64,17 @@ pub fn network_config_snippet_message(
     let credentials = credentials_path
         .map(|path| format!("\"credentials={path}\" "))
         .unwrap_or_default();
+    // `options` is DriveDock's own `ro,uid=N,gid=N`, so it needs no escaping.
+    let chosen: String = options
+        .split(',')
+        .filter(|o| !o.is_empty())
+        .map(|o| format!("\"{o}\" "))
+        .collect();
     format!(
         "\"{mount_point}\" will not mount automatically yet. This is NixOS: /etc/fstab is \
          generated from your configuration and DriveDock does not edit it, so add this to \
          your NixOS configuration and run nixos-rebuild:\n\n\
-         fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ {credentials}\"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
+         fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ {credentials}{chosen}\"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
     )
 }
 
@@ -83,6 +90,7 @@ mod tests {
             "//fileserver/a\"; ${builtins.abort 1} \\",
             "cifs",
             Some("/etc/drivedock/credentials/share.cred"),
+            "",
         );
         assert!(msg.contains(r#"device = "//fileserver/a\"; \${builtins.abort 1} \\";"#));
     }
@@ -94,6 +102,7 @@ mod tests {
             "//fileserver/media",
             "cifs",
             Some("/etc/drivedock/credentials/media-fileserver.cred"),
+            "",
         );
         assert!(msg.contains("/mnt/media-fileserver"));
         assert!(msg.contains("//fileserver/media"));
@@ -104,9 +113,15 @@ mod tests {
 
     #[test]
     fn test_network_config_snippet_without_credentials_file_names_none() {
-        let msg = network_config_snippet_message("/mnt/nas", "nas:/export", "nfs", None);
+        let msg = network_config_snippet_message("/mnt/nas", "nas:/export", "nfs", None, "");
         assert!(!msg.contains("credentials"));
         assert!(msg.contains(r#"options = [ "_netdev" "nofail" "nosuid" "nodev" ];"#));
+    }
+
+    #[test]
+    fn test_network_config_snippet_includes_chosen_options() {
+        let msg = network_config_snippet_message("/mnt/nas", "//nas/x", "cifs", None, "ro,uid=1000,gid=100");
+        assert!(msg.contains(r#"options = [ "ro" "uid=1000" "gid=100" "_netdev""#));
     }
 
     #[test]
