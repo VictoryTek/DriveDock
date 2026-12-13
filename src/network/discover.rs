@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
 use crate::network::mount::is_persisted;
-use crate::share_name::same_source;
+use crate::share_name::{same_source, source_key};
 
 /// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
@@ -43,9 +43,9 @@ pub struct NetworkShare {
 
 impl NetworkShare {
     /// Identifies the share while an operation runs on it. Two spellings of one URI
-    /// (typed and discovered) have the same key.
+    /// (typed and discovered, or differing in letter case) have the same key.
     pub fn busy_key(&self) -> String {
-        mount_source_from_uri(&self.uri).unwrap_or_else(|| self.uri.clone())
+        mount_source_from_uri(&self.uri).map_or_else(|| self.uri.clone(), |s| source_key(&s))
     }
 
     fn protocol_from_uri(uri: &str) -> String {
@@ -103,7 +103,7 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
 fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
-        if !shares.iter().any(|s| same_optional_source(mount_source_from_uri(&s.uri), &source)) {
+        if !shares.iter().any(|s| same_optional_source(mount_source_from_uri(&s.uri), source.as_deref())) {
             shares.push(share.clone());
         }
     }
@@ -120,7 +120,7 @@ fn add_unlisted_mounts(shares: &mut Vec<NetworkShare>, proc_mounts: &str) {
             continue;
         };
         if shares.iter().any(|s| {
-            same_optional_source(mount_source_from_uri(&s.uri), &Some(source.clone()))
+            same_optional_source(mount_source_from_uri(&s.uri), Some(source.as_str()))
         }) {
             continue;
         }
@@ -303,7 +303,7 @@ pub(crate) fn mount_source_from_uri(uri: &str) -> Option<String> {
 
 /// Whether two optional mount sources are both present and name the same share, or
 /// both absent (so two unsupported URIs still compare as before).
-fn same_optional_source(a: Option<String>, b: &Option<String>) -> bool {
+fn same_optional_source(a: Option<String>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => same_source(&a, b),
         (None, None) => true,
@@ -486,6 +486,18 @@ mod tests {
             network_mount_point(proc_mounts, "smb://NAS.local/Media"),
             Some(PathBuf::from("/mnt/media"))
         );
+    }
+
+    #[test]
+    fn test_busy_key_ignores_case() {
+        let make = |uri: &str| NetworkShare {
+            display_name: "m".into(),
+            protocol: "SMB".into(),
+            uri: uri.into(),
+            mount_point: None,
+            persisted: false,
+        };
+        assert_eq!(make("smb://NAS.local/Media").busy_key(), make("smb://nas.local/media").busy_key());
     }
 
     #[test]

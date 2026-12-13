@@ -18,30 +18,29 @@ pub fn slugify(name: &str) -> String {
     slug
 }
 
-/// Whether two mount sources name the same share. Host names compare without regard to
-/// case, and so does an SMB share name (`//host/share[/sub]`); an NFS export path
-/// (`host:/export`) stays case-sensitive, as does anything else.
+/// A mount source with the parts that do not matter for its identity lowercased: the
+/// host, and an SMB share name (`//host/share[/sub]`). An NFS export path (`host:/export`),
+/// an SMB subpath, and any other source are left as they are.
+pub fn source_key(source: &str) -> String {
+    if let Some(rest) = source.strip_prefix("//") {
+        if let Some((host, rest)) = rest.split_once('/') {
+            let (share, sub) = rest.split_once('/').map_or((rest, None), |(s, t)| (s, Some(t)));
+            let mut key = format!("//{}/{}", host.to_lowercase(), share.to_lowercase());
+            if let Some(sub) = sub {
+                key.push('/');
+                key.push_str(sub);
+            }
+            return key;
+        }
+    } else if let Some((host, path)) = source.split_once(":/") {
+        return format!("{}:/{path}", host.to_lowercase());
+    }
+    source.to_string()
+}
+
+/// Whether two mount sources name the same share (see `source_key`).
 pub fn same_source(a: &str, b: &str) -> bool {
-    /// (host, rest, is_smb); for SMB, `rest` is `share[/sub]`.
-    fn split(source: &str) -> Option<(&str, &str, bool)> {
-        match source.strip_prefix("//") {
-            Some(rest) => rest.split_once('/').map(|(host, rest)| (host, rest, true)),
-            None => source.split_once(":/").map(|(host, path)| (host, path, false)),
-        }
-    }
-    match (split(a), split(b)) {
-        (Some((host_a, rest_a, true)), Some((host_b, rest_b, true))) => {
-            let (share_a, sub_a) = rest_a.split_once('/').unwrap_or((rest_a, ""));
-            let (share_b, sub_b) = rest_b.split_once('/').unwrap_or((rest_b, ""));
-            host_a.eq_ignore_ascii_case(host_b)
-                && share_a.eq_ignore_ascii_case(share_b)
-                && sub_a == sub_b
-        }
-        (Some((host_a, path_a, false)), Some((host_b, path_b, false))) => {
-            host_a.eq_ignore_ascii_case(host_b) && path_a == path_b
-        }
-        _ => a == b,
-    }
+    source_key(a) == source_key(b)
 }
 
 /// FNV-1a: a fixed algorithm, so the GUI and the helper always agree.
