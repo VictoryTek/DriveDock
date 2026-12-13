@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+use crate::dock::DockResult;
 use crate::network::{self, Credentials, NetworkShare};
 use crate::system::{self, MountedDrive};
 
@@ -169,7 +170,11 @@ impl Item {
 
     /// Turn "permanently dock" on or off. Turning it on for an SMB share asks for
     /// credentials first, over `parent`.
-    pub async fn set_permanent(&self, enable: bool, parent: Option<&gtk::Window>) -> Outcome {
+    pub async fn set_permanent(
+        &self,
+        enable: bool,
+        parent: Option<&gtk::Window>,
+    ) -> Option<Result<DockResult, String>> {
         let result = match self {
             Item::Drive(drive) => {
                 // The fstab entry needs a mount point.
@@ -181,7 +186,7 @@ impl Item {
                 network::set_persistent(share, creds, enable).await
             }
         };
-        Some(result.map(|done| done.message).map_err(|e| {
+        Some(result.map_err(|e| {
             failure(
                 "Failed to toggle permanent dock",
                 "Failed to update permanent dock",

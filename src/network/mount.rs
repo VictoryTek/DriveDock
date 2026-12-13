@@ -339,7 +339,7 @@ pub async fn set_persistent(
 
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
-    let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
+    let result = dock::status_message(dock::detect_os(), enable, &mount_point, || {
         let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
         dock::nixos::network_config_snippet_message(
             &mount_point,
@@ -349,7 +349,7 @@ pub async fn set_persistent(
         )
     });
 
-    Ok(DockResult { message })
+    Ok(result)
 }
 
 /// The user dismissed the credentials dialog, so the operation must not run.

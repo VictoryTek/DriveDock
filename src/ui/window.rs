@@ -7,6 +7,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::dock::DockResult;
 use crate::network;
 use crate::system;
 use crate::ui::connect::address_dialog;
@@ -67,17 +68,56 @@ fn claim_row(control: &impl IsA<gtk::Widget>, refresher: &Refresher, key: &str) 
 struct StatusHandle {
     icon: gtk::Image,
     label: gtk::Label,
+    /// Copies `snippet`; shown only while the message carries one.
+    copy: gtk::Button,
+    snippet: Rc<RefCell<Option<String>>>,
 }
 
 impl StatusHandle {
-    fn set_ok(&self, message: &str) {
-        self.icon.set_icon_name(Some("emblem-ok-symbolic"));
+    fn new() -> Self {
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy the NixOS config snippet")
+            .valign(gtk::Align::Start)
+            .css_classes(["flat"])
+            .visible(false)
+            .build();
+        let handle = Self {
+            icon: gtk::Image::from_icon_name("emblem-ok-symbolic"),
+            label: gtk::Label::new(None),
+            copy,
+            snippet: Rc::default(),
+        };
+        let snippet = handle.snippet.clone();
+        handle.copy.connect_clicked(move |button| {
+            if let Some(text) = snippet.borrow().as_deref() {
+                button.clipboard().set_text(text);
+            }
+        });
+        handle
+    }
+
+    fn show(&self, icon: &str, message: &str, snippet: Option<String>) {
+        self.icon.set_icon_name(Some(icon));
         self.label.set_label(message);
+        self.copy.set_visible(snippet.is_some());
+        *self.snippet.borrow_mut() = snippet;
+    }
+
+    fn set_ok(&self, message: &str) {
+        self.show("emblem-ok-symbolic", message, None);
     }
 
     fn set_error(&self, message: &str) {
-        self.icon.set_icon_name(Some("dialog-error-symbolic"));
-        self.label.set_label(message);
+        self.show("dialog-error-symbolic", message, None);
+    }
+
+    /// Report a finished "permanently dock" toggle, with a copy button for its snippet.
+    fn report_dock(&self, result: Result<DockResult, String>) {
+        match result {
+            Ok(done) => self.show("emblem-ok-symbolic", &done.message, done.snippet),
+            Err(message) => self.set_error(&message),
+        }
     }
 
     fn report(&self, result: Result<String, String>) {
@@ -269,22 +309,22 @@ impl Window {
             .margin_end(8)
             .build();
 
-        let icon = gtk::Image::from_icon_name("emblem-ok-symbolic");
-        icon.set_valign(gtk::Align::Start);
+        let status = StatusHandle::new();
+        status.icon.set_valign(gtk::Align::Start);
+        status
+            .label
+            .set_label("Ready \u{2014} DriveDock is ready to manage your drives and shares");
+        status.label.set_wrap(true);
+        status.label.set_xalign(0.0);
+        status.label.set_selectable(true);
+        status.label.set_hexpand(true);
 
-        let label = gtk::Label::builder()
-            .label("Ready \u{2014} DriveDock is ready to manage your drives and shares")
-            .wrap(true)
-            .xalign(0.0)
-            .selectable(true)
-            .hexpand(true)
-            .build();
-
-        status_box.append(&icon);
-        status_box.append(&label);
+        status_box.append(&status.icon);
+        status_box.append(&status.label);
+        status_box.append(&status.copy);
         group.add(&status_box);
 
-        (group.upcast(), StatusHandle { icon, label })
+        (group.upcast(), status)
     }
 
     /// Repopulate the local drive rows. Call it through its `Refresher`.
@@ -495,7 +535,7 @@ impl Window {
                     revert();
                 }
                 if let Some(result) = outcome {
-                    status.report(result);
+                    status.report_dock(result);
                 }
             });
         });
@@ -616,16 +656,32 @@ mod tests {
     }
 
     #[test]
+    fn test_copy_button_shows_only_for_a_snippet() {
+        crate::ui::gtk_test(|| {
+            let status = StatusHandle::new();
+            let done = |snippet: Option<&str>| {
+                Ok(DockResult { message: "msg".into(), snippet: snippet.map(String::from) })
+            };
+            assert!(!status.copy.is_visible());
+            status.report_dock(done(Some("fileSystems = {};")));
+            assert!(status.copy.is_visible());
+            assert_eq!(status.snippet.borrow().as_deref(), Some("fileSystems = {};"));
+            status.report_dock(done(None));
+            assert!(!status.copy.is_visible());
+            status.report_dock(done(Some("x")));
+            status.set_error("bad");
+            assert!(!status.copy.is_visible());
+        });
+    }
+
+    #[test]
     fn test_rows_offer_the_actions_their_state_allows() {
         const BOX: &str = "Permanently dock (mount automatically at boot)";
         const OPEN: &str = "Open in Files";
         crate::ui::gtk_test(|| {
             adw::init().unwrap();
             let refresher = Refresher::new(REFRESH_DELAY, |_| async {});
-            let status = StatusHandle {
-                icon: gtk::Image::new(),
-                label: gtk::Label::new(None),
-            };
+            let status = StatusHandle::new();
             let row = |item| offered(&Window::create_row(item, refresher.clone(), status.clone()));
             let tooltips = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 

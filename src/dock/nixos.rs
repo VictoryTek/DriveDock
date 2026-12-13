@@ -7,7 +7,18 @@
 //! GUI app; the technically honest behavior is to say so and hand the user the exact
 //! declarative config snippet to add themselves.
 
-/// Build the user-facing guidance message shown in the Status section after enabling
+use super::DockResult;
+
+/// Split guidance into the text shown in the Status section (prose, a blank line, then
+/// the snippet) and the snippet alone, which the Status section's copy button copies.
+fn guidance(prose: String, snippet: String) -> DockResult {
+    DockResult {
+        message: format!("{prose}\n\n{snippet}"),
+        snippet: Some(snippet),
+    }
+}
+
+/// Build the user-facing guidance shown in the Status section after enabling
 /// "permanently dock" on NixOS. Distinct in wording from the non-NixOS message
 /// (`crate::dock::status_message`) - this asymmetry must be visible in the UI
 /// copy itself, not just code comments.
@@ -16,7 +27,7 @@ pub fn config_snippet_message(
     fs_type: &str,
     options: &str,
     uuid: Option<&str>,
-) -> String {
+) -> DockResult {
     let device = match uuid {
         Some(uuid) => format!("/dev/disk/by-uuid/{uuid}"),
         None => "/dev/disk/by-uuid/<uuid>".to_string(),
@@ -32,11 +43,15 @@ pub fn config_snippet_message(
             .join(" ")
     };
 
-    format!(
-        "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
-         /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
-         future rebuild, add this to your NixOS configuration:\n\n\
-         fileSystems.\"{mount_point}\" = {{\n  device = \"{device}\";\n  fsType = \"{fs_type}\";\n  options = [ {opts} ];\n}};"
+    guidance(
+        format!(
+            "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
+             /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
+             future rebuild, add this to your NixOS configuration:"
+        ),
+        format!(
+            "fileSystems.\"{mount_point}\" = {{\n  device = \"{device}\";\n  fsType = \"{fs_type}\";\n  options = [ {opts} ];\n}};"
+        ),
     )
 }
 
@@ -52,18 +67,22 @@ pub fn network_config_snippet_message(
     source: &str,
     fs_type: &str,
     credentials_path: &str,
-) -> String {
+) -> DockResult {
     // The share name comes from the server, so keep it from ending the Nix string or
     // starting an interpolation. The other values are built by DriveDock.
     let source = source
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace("${", "\\${");
-    format!(
-        "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
-         /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
-         future rebuild, add this to your NixOS configuration:\n\n\
-         fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ \"credentials={credentials_path}\" \"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
+    guidance(
+        format!(
+            "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
+             /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
+             future rebuild, add this to your NixOS configuration:"
+        ),
+        format!(
+            "fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ \"credentials={credentials_path}\" \"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
+        ),
     )
 }
 
@@ -79,7 +98,8 @@ mod tests {
             "//fileserver/a\"; ${builtins.abort 1} \\",
             "cifs",
             "/etc/drivedock/credentials/share.cred",
-        );
+        )
+        .message;
         assert!(msg.contains(r#"device = "//fileserver/a\"; \${builtins.abort 1} \\";"#));
     }
 
@@ -90,7 +110,8 @@ mod tests {
             "//fileserver/media",
             "cifs",
             "/etc/drivedock/credentials/media-fileserver.cred",
-        );
+        )
+        .message;
         assert!(msg.contains("/mnt/media-fileserver"));
         assert!(msg.contains("//fileserver/media"));
         assert!(msg.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
@@ -100,7 +121,7 @@ mod tests {
 
     #[test]
     fn test_config_snippet_includes_mount_point_and_uuid() {
-        let msg = config_snippet_message("/mnt/data", "ext4", "defaults", Some("1234-ABCD"));
+        let msg = config_snippet_message("/mnt/data", "ext4", "defaults", Some("1234-ABCD")).message;
         assert!(msg.contains("/mnt/data"));
         assert!(msg.contains("1234-ABCD"));
         assert!(msg.contains("fileSystems"));
@@ -108,8 +129,23 @@ mod tests {
 
     #[test]
     fn test_config_snippet_without_uuid_uses_placeholder() {
-        let msg = config_snippet_message("/mnt/data", "ext4", "", None);
+        let msg = config_snippet_message("/mnt/data", "ext4", "", None).message;
         assert!(msg.contains("<uuid>"));
         assert!(msg.contains("\"defaults\""));
+    }
+
+    #[test]
+    fn test_snippet_is_separate_from_the_prose() {
+        let local = config_snippet_message("/mnt/data", "ext4", "defaults", Some("1234-ABCD"));
+        let snippet = local.snippet.expect("local guidance has a snippet");
+        assert!(snippet.starts_with("fileSystems.\"/mnt/data\" = {"));
+        assert!(snippet.ends_with("};"));
+        assert!(!snippet.contains("NixOS"));
+        assert!(local.message.ends_with(&snippet));
+
+        let net = network_config_snippet_message("/mnt/nas", "//nas/x", "cifs", "/etc/x.cred");
+        let snippet = net.snippet.expect("network guidance has a snippet");
+        assert!(snippet.starts_with("fileSystems.\"/mnt/nas\" = {"));
+        assert!(net.message.ends_with(&snippet));
     }
 }
