@@ -326,6 +326,7 @@ pub async fn set_persistent(
     let slug = share_slug(share)?;
     let mount_point = mount_point_for_slug(&slug);
 
+    let creds_given = creds.is_some();
     let request = MountRequest {
         share_name: &slug,
         fs_type,
@@ -340,12 +341,14 @@ pub async fn set_persistent(
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
     let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
-        let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
+        // Only a share mounted with credentials has a file; NFS gets none.
+        let credentials_path =
+            creds_given.then(|| format!("/etc/drivedock/credentials/{slug}.cred"));
         dock::nixos::network_config_snippet_message(
             &mount_point,
             &source,
             fs_type,
-            &credentials_path,
+            credentials_path.as_deref(),
         )
     });
 
