@@ -41,7 +41,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -443,9 +443,17 @@ fn rewrite_locked(
     let contents = read_or_empty(path)?;
     let updated = transform(&contents);
 
+    // The new file keeps the old file's mode, not the caller's umask (0644 if none).
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o7777,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(format!("failed to stat {shown}: {e}")),
+    };
+
     let tmp_path = format!("{shown}.drivedock.tmp");
     fs::File::create(&tmp_path)
         .and_then(|mut tmp| {
+            tmp.set_permissions(fs::Permissions::from_mode(mode))?;
             tmp.write_all(updated.as_bytes())?;
             tmp.sync_all()
         })
@@ -1312,6 +1320,19 @@ mod tests {
         rewrite_locked(&fstab, &lock, |old| format!("{old}line\n")).unwrap();
 
         assert_eq!(fs::read_to_string(&fstab).unwrap(), "line\n");
+        assert_eq!(fs::metadata(&fstab).unwrap().permissions().mode() & 0o7777, 0o644);
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_rewrite_keeps_the_existing_mode() {
+        let (fstab, lock) = fstab_fixture("mode");
+        fs::write(&fstab, "old\n").unwrap();
+        fs::set_permissions(&fstab, fs::Permissions::from_mode(0o640)).unwrap();
+
+        rewrite_locked(&fstab, &lock, |old| format!("{old}new\n")).unwrap();
+
+        assert_eq!(fs::metadata(&fstab).unwrap().permissions().mode() & 0o7777, 0o640);
         fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 }
