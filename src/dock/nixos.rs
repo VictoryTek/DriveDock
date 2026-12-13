@@ -60,9 +60,9 @@ pub fn network_config_snippet_message(
         .replace('"', "\\\"")
         .replace("${", "\\${");
     format!(
-        "\"{mount_point}\" will mount automatically after a plain reboot. This is NixOS: \
-         /etc/fstab is regenerated on every nixos-rebuild, so to make this mount survive a \
-         future rebuild, add this to your NixOS configuration:\n\n\
+        "\"{mount_point}\" will not mount automatically yet. This is NixOS: /etc/fstab is \
+         generated from your configuration and DriveDock does not edit it, so add this to \
+         your NixOS configuration and run nixos-rebuild:\n\n\
          fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ \"credentials={credentials_path}\" \"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
     )
 }
