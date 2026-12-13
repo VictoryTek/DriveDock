@@ -11,9 +11,9 @@
 //!
 //! Subcommands:
 //! - `mount`: mkdir -p the mount point, write a 0600 root:root credentials file if
-//!   credentials are present, then `mount.cifs`/`mount.nfs` (idempotent: no-op if
-//!   already mounted per `/proc/mounts`). A failed mount deletes the credentials file
-//!   unless `/etc/fstab` uses it.
+//!   credentials are present (blank ones keep a saved file and mount with it), then
+//!   `mount.cifs`/`mount.nfs` (idempotent: no-op if already mounted per `/proc/mounts`).
+//!   A failed mount deletes a credentials file it wrote, unless `/etc/fstab` uses it.
 //! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted), then
 //!   delete its credentials file unless `/etc/fstab` uses it.
 //! - `persist`: write the credentials file if credentials are present, then an
@@ -151,10 +151,23 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     fs::create_dir_all(mount_point)
         .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
 
-    let cred_path = has_credentials(request).then(|| credentials_path(slug));
-    mount_share(request, cred_path.as_deref()).map_err(|error| {
+    // Blank credentials leave a saved file alone and mount with it (mount.cifs
+    // without any credentials option would prompt for a root password instead of
+    // going anonymous), so a later boot mount from fstab keeps working.
+    let saved_path = credentials_path(slug);
+    // No credentials in the request (every NFS mount) never uses a credentials file.
+    let action = if has_credentials(request) {
+        persist_credentials_action(request, saved_path.exists())
+    } else {
+        CredentialsAction::Omit
+    };
+    let cred_path = (action != CredentialsAction::Omit).then_some(saved_path);
+    let write = action == CredentialsAction::Write;
+    mount_share(request, cred_path.as_deref(), write).map_err(|error| {
+        // Only a file written by this request is cleaned up; a saved one stays.
         let cleanup = cred_path
             .as_deref()
+            .filter(|_| write)
             .map_or(Ok(()), |path| remove_unused_credentials(Path::new(FSTAB_PATH), path));
         match cleanup {
             Ok(()) => error,
@@ -167,9 +180,10 @@ fn proc_mounts() -> Result<String, String> {
     read_proc_mounts().map_err(|e| format!("failed to read /proc/mounts: {e}"))
 }
 
-/// Write the credentials file at `cred_path`, if any, and mount the share with it.
-fn mount_share(request: &Request, cred_path: Option<&Path>) -> Result<(), String> {
-    if let Some(cred_path) = cred_path {
+/// Mount the share with the credentials file at `cred_path`, if any, writing it first
+/// when `write` is set (otherwise the saved file is used as is).
+fn mount_share(request: &Request, cred_path: Option<&Path>, write: bool) -> Result<(), String> {
+    if let (Some(cred_path), true) = (cred_path, write) {
         write_credentials_file(request, cred_path)?;
     }
 
@@ -619,7 +633,7 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// What `persist` does about the share's credentials file.
+/// What `mount` and `persist` do about the share's credentials file.
 #[derive(Debug, PartialEq, Eq)]
 enum CredentialsAction {
     Write,
@@ -633,7 +647,7 @@ fn has_credentials(request: &Request) -> bool {
 
 /// Supplied credentials replace the share's file. Blank ones (the GUI dialog sends
 /// empty strings) are written only if there is no file, so they never wipe a saved
-/// password.
+/// password. Used by `mount` and `persist`.
 fn persist_credentials_action(request: &Request, existing_file: bool) -> CredentialsAction {
     let blank = [&request.username, &request.password]
         .iter()
