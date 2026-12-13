@@ -806,7 +806,9 @@ mod tests {
         assert!(check_mount_point_matches_slug("/mnt/media", "media").is_ok());
         assert!(check_mount_point_matches_slug("/mnt/other", "media").is_err());
         assert!(check_mount_point_matches_slug("/mnt/Media", "media").is_err());
-=======
+    }
+
+    #[test]
     fn test_failure_output_joins_stderr_and_stdout() {
         let out = |stdout: &[u8], stderr: &[u8]| std::process::Output {
             status: Default::default(),
