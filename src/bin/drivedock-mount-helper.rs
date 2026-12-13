@@ -13,7 +13,8 @@
 //! - `mount`: mkdir -p the mount point, write a 0600 root:root credentials file if
 //!   credentials are present (blank ones keep a saved file and mount with it), then
 //!   `mount.cifs`/`mount.nfs` (idempotent: no-op if already mounted per `/proc/mounts`).
-//!   A failed mount deletes a credentials file it wrote, unless `/etc/fstab` uses it.
+//!   A successful mount deletes the credentials file (the kernel no longer needs it), and
+//!   a failed one a file it wrote, both unless `/etc/fstab` uses it.
 //! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted), then
 //!   delete its credentials file unless `/etc/fstab` uses it.
 //! - `persist`: write the credentials file if credentials are present, then an
@@ -163,17 +164,30 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     };
     let cred_path = (action != CredentialsAction::Omit).then_some(saved_path);
     let write = action == CredentialsAction::Write;
-    mount_share(request, cred_path.as_deref(), write).map_err(|error| {
-        // Only a file written by this request is cleaned up; a saved one stays.
-        let cleanup = cred_path
-            .as_deref()
-            .filter(|_| write)
-            .map_or(Ok(()), |path| remove_unused_credentials(Path::new(FSTAB_PATH), path));
-        match cleanup {
-            Ok(()) => error,
-            Err(cleanup) => format!("{error}; {cleanup}"),
-        }
-    })
+    let mounted = mount_share(request, cred_path.as_deref(), write);
+    finish_mount(mounted, cred_path.as_deref(), write, Path::new(FSTAB_PATH))
+}
+
+/// Clean up the credentials file once `mount_share` is done. After a successful mount the
+/// kernel no longer needs it, so it is deleted unless an `/etc/fstab` entry uses it (which
+/// needs it at boot); otherwise a password would stay on disk after a reboot or a manual
+/// `umount`, with no Undock button to remove it. After a failed mount only a file this
+/// request wrote is deleted; a saved one stays.
+fn finish_mount(
+    mounted: Result<(), String>,
+    cred_path: Option<&Path>,
+    written: bool,
+    fstab_path: &Path,
+) -> Result<(), String> {
+    let cleanup = cred_path
+        .filter(|_| mounted.is_ok() || written)
+        .map_or(Ok(()), |path| remove_unused_credentials(fstab_path, path));
+    match (mounted, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(cleanup)) => Err(format!("mounted, but {cleanup}")),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
+    }
 }
 
 fn proc_mounts() -> Result<String, String> {
@@ -1188,6 +1202,47 @@ mod tests {
         fs::create_dir(&fstab).unwrap();
         assert!(remove_unused_credentials(&fstab, &cred).is_err());
         assert!(cred.exists());
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_finish_mount_deletes_unused_credentials_only_as_documented() {
+        let (fstab, _) = fstab_fixture("finish");
+        let cred = fstab.with_file_name("media.cred");
+        let entry = format!("//fs/media /mnt/media cifs credentials={} 0 0\n", cred.display());
+        let finish = |mounted: Result<(), String>, written| {
+            finish_mount(mounted, Some(&cred), written, &fstab)
+        };
+        let fail = || Err("mount failed".to_string());
+
+        fs::write(&fstab, "UUID=1 / ext4 defaults 0 1\n").unwrap();
+        // Success: the file goes, written by this request or saved earlier.
+        for written in [true, false] {
+            fs::write(&cred, "password=secret\n").unwrap();
+            assert_eq!(finish(Ok(()), written), Ok(()));
+            assert!(!cred.exists(), "mounted, written={written}");
+        }
+        // Failure: only a file this request wrote goes.
+        fs::write(&cred, "password=secret\n").unwrap();
+        assert_eq!(finish(fail(), false), Err("mount failed".to_string()));
+        assert!(cred.exists());
+        assert_eq!(finish(fail(), true), Err("mount failed".to_string()));
+        assert!(!cred.exists());
+
+        // An fstab entry that uses it keeps it.
+        fs::write(&fstab, entry).unwrap();
+        fs::write(&cred, "password=secret\n").unwrap();
+        assert_eq!(finish(Ok(()), true), Ok(()));
+        assert!(cred.exists());
+
+        // No credentials file at all (NFS) is fine.
+        assert_eq!(finish_mount(Ok(()), None, false, &fstab), Ok(()));
+
+        // A cleanup failure after a successful mount is reported as such.
+        fs::remove_file(&fstab).unwrap();
+        fs::create_dir(&fstab).unwrap();
+        let error = finish(Ok(()), true).unwrap_err();
+        assert!(error.starts_with("mounted, but "), "{error}");
         fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 
