@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use crate::mount_table::{network_mounts, read_proc_mounts};
 use crate::network::mount::is_persisted;
+use crate::share_name::same_source;
 
 /// A network share, discovered via GVfs (`network:///`) or typed by the user.
 #[derive(Debug, Clone)]
@@ -102,7 +103,7 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
 fn add_typed_shares(shares: &mut Vec<NetworkShare>, typed: &[NetworkShare]) {
     for share in typed {
         let source = mount_source_from_uri(&share.uri);
-        if !shares.iter().any(|s| mount_source_from_uri(&s.uri) == source) {
+        if !shares.iter().any(|s| same_optional_source(mount_source_from_uri(&s.uri), &source)) {
             shares.push(share.clone());
         }
     }
@@ -118,10 +119,9 @@ fn add_unlisted_mounts(shares: &mut Vec<NetworkShare>, proc_mounts: &str) {
         let Some(uri) = uri_from_mount_source(&source) else {
             continue;
         };
-        if shares
-            .iter()
-            .any(|s| mount_source_from_uri(&s.uri).as_deref() == Some(source.as_str()))
-        {
+        if shares.iter().any(|s| {
+            same_optional_source(mount_source_from_uri(&s.uri), &Some(source.clone()))
+        }) {
             continue;
         }
         let name = source.rsplit(['/', ':']).find(|part| !part.is_empty());
@@ -301,6 +301,16 @@ pub(crate) fn mount_source_from_uri(uri: &str) -> Option<String> {
     }
 }
 
+/// Whether two optional mount sources are both present and name the same share, or
+/// both absent (so two unsupported URIs still compare as before).
+fn same_optional_source(a: Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_source(&a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Percent-decode one URI segment. `None` for a bad escape, an encoded `/` or NUL, or
 /// a result that is not UTF-8.
 fn percent_decode(segment: &str) -> Option<String> {
@@ -313,7 +323,7 @@ fn percent_decode(segment: &str) -> Option<String> {
 pub(crate) fn network_mount_point(proc_mounts: &str, uri: &str) -> Option<PathBuf> {
     let source = mount_source_from_uri(uri)?;
     network_mounts(proc_mounts)
-        .find(|(mount_source, _)| *mount_source == source)
+        .find(|(mount_source, _)| same_source(mount_source, &source))
         .map(|(_, dir)| PathBuf::from(dir))
 }
 
@@ -467,6 +477,31 @@ mod tests {
              //fileserver/Café /mnt/caf cifs rw 0 0\n";
         assert!(network_mount_point(proc_mounts, "smb://fileserver/My%20Share").is_some());
         assert!(network_mount_point(proc_mounts, "smb://fileserver/Caf%C3%A9").is_some());
+    }
+
+    #[test]
+    fn test_network_mount_point_ignores_host_and_smb_share_case() {
+        let proc_mounts = "//nas.local/media /mnt/media cifs rw 0 0\n";
+        assert_eq!(
+            network_mount_point(proc_mounts, "smb://NAS.local/Media"),
+            Some(PathBuf::from("/mnt/media"))
+        );
+    }
+
+    #[test]
+    fn test_add_typed_shares_skips_one_differing_only_in_case() {
+        let make = |uri: &str| NetworkShare {
+            display_name: "media".into(),
+            protocol: "SMB".into(),
+            uri: uri.into(),
+            mount_point: None,
+            persisted: false,
+        };
+        let mut shares = vec![make("smb://nas.local/media")];
+        add_typed_shares(&mut shares, &[make("smb://NAS.local/media")]);
+        assert_eq!(shares.len(), 1);
+        add_typed_shares(&mut shares, &[make("smb://nas.local/other")]);
+        assert_eq!(shares.len(), 2);
     }
 
     #[test]

@@ -18,6 +18,32 @@ pub fn slugify(name: &str) -> String {
     slug
 }
 
+/// Whether two mount sources name the same share. Host names compare without regard to
+/// case, and so does an SMB share name (`//host/share[/sub]`); an NFS export path
+/// (`host:/export`) stays case-sensitive, as does anything else.
+pub fn same_source(a: &str, b: &str) -> bool {
+    /// (host, rest, is_smb); for SMB, `rest` is `share[/sub]`.
+    fn split(source: &str) -> Option<(&str, &str, bool)> {
+        match source.strip_prefix("//") {
+            Some(rest) => rest.split_once('/').map(|(host, rest)| (host, rest, true)),
+            None => source.split_once(":/").map(|(host, path)| (host, path, false)),
+        }
+    }
+    match (split(a), split(b)) {
+        (Some((host_a, rest_a, true)), Some((host_b, rest_b, true))) => {
+            let (share_a, sub_a) = rest_a.split_once('/').unwrap_or((rest_a, ""));
+            let (share_b, sub_b) = rest_b.split_once('/').unwrap_or((rest_b, ""));
+            host_a.eq_ignore_ascii_case(host_b)
+                && share_a.eq_ignore_ascii_case(share_b)
+                && sub_a == sub_b
+        }
+        (Some((host_a, path_a, false)), Some((host_b, path_b, false))) => {
+            host_a.eq_ignore_ascii_case(host_b) && path_a == path_b
+        }
+        _ => a == b,
+    }
+}
+
 /// FNV-1a: a fixed algorithm, so the GUI and the helper always agree.
 pub fn name_hash(name: &str) -> u64 {
     name.bytes().fold(0xcbf29ce484222325u64, |h, b| {
@@ -50,7 +76,7 @@ pub fn source_using_slug(
                 std::path::Path::new(dir) == std::path::Path::new(mount_point) || line.ends_with(&tag);
             (uses_slug && fs_type != "autofs").then(|| other.replace("\\040", " "))
         })
-        .find(|other| other != source)
+        .find(|other| !same_source(other, source))
 }
 
 #[cfg(test)]
@@ -74,6 +100,23 @@ mod tests {
         assert_eq!(slugify(&slug), slug, "idempotent");
         assert!(slugify("!!!").starts_with("share-"));
         assert_eq!(slugify(""), "");
+    }
+
+    #[test]
+    fn test_same_source_ignores_case_of_host_and_smb_share() {
+        assert!(same_source("//NAS.local/Media", "//nas.local/media"));
+        assert!(same_source("NAS:/export/a", "nas:/export/a"));
+        assert!(!same_source("nas:/export/A", "nas:/export/a"), "NFS path is case-sensitive");
+        assert!(!same_source("//nas/media/Sub", "//nas/media/sub"));
+        assert!(!same_source("//nas/media", "//nas2/media"));
+        assert!(!same_source("//nas/media", "nas:/media"));
+        assert!(!same_source("/dev/sda1", "/DEV/sda1"));
+    }
+
+    #[test]
+    fn test_source_using_slug_ignores_case() {
+        let mounts = "//NAS/Media /mnt/media cifs rw 0 0\n";
+        assert_eq!(source_using_slug(mounts, "", "media", "/mnt/media", "//nas/media"), None);
     }
 
     #[test]

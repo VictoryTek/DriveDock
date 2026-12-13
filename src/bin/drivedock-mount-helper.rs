@@ -35,7 +35,7 @@ mod share_name;
 
 use mount_table::{network_mounts, read_proc_mounts};
 use serde::Deserialize;
-use share_name::{slugify, source_using_slug};
+use share_name::{same_source, slugify, source_using_slug};
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
@@ -611,7 +611,7 @@ fn validate_mount_point(mount_point: &str) -> Result<(), String> {
 /// network mount whose source matches `source`.
 fn is_mounted(proc_mounts: &str, mount_point: &str, source: &str) -> bool {
     network_mounts(proc_mounts)
-        .any(|(mount_source, mount_dir)| mount_dir == mount_point && mount_source == source)
+        .any(|(mount_source, mount_dir)| mount_dir == mount_point && same_source(&mount_source, source))
 }
 
 /// Whether any network share is mounted at `mount_point`.
@@ -801,6 +801,15 @@ mod tests {
             line,
             "//fileserver/My\\040Share /mnt/myshare cifs nosuid,nodev,_netdev,nofail 0 0  # drivedock:myshare"
         );
+    }
+
+    #[test]
+    fn test_is_mounted_ignores_host_and_smb_share_case() {
+        let proc_mounts = "//FileServer/Media /mnt/media cifs rw 0 0\n";
+        assert!(is_mounted(proc_mounts, "/mnt/media", "//fileserver/media"));
+        let nfs = "FileServer:/Export /mnt/e nfs rw 0 0\n";
+        assert!(is_mounted(nfs, "/mnt/e", "fileserver:/Export"));
+        assert!(!is_mounted(nfs, "/mnt/e", "fileserver:/export"));
     }
 
     #[test]
