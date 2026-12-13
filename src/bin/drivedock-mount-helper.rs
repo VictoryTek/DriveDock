@@ -11,9 +11,9 @@
 //!
 //! Subcommands:
 //! - `mount`: mkdir -p the mount point, write a 0600 root:root credentials file if
-//!   credentials are present, then `mount.cifs`/`mount.nfs` (idempotent: no-op if
-//!   already mounted per `/proc/mounts`). A failed mount deletes the credentials file
-//!   unless `/etc/fstab` uses it.
+//!   credentials are present (blank ones leave a saved file alone and mount without it), then
+//!   `mount.cifs`/`mount.nfs` (idempotent: no-op if already mounted per `/proc/mounts`).
+//!   A failed mount deletes a credentials file it wrote, unless `/etc/fstab` uses it.
 //! - `unmount`: `umount` the mount point (idempotent: no-op if not mounted), then
 //!   delete its credentials file unless `/etc/fstab` uses it.
 //! - `persist`: write the credentials file if credentials are present, then an
@@ -151,7 +151,11 @@ fn cmd_mount(request: &Request, slug: &str) -> Result<(), String> {
     fs::create_dir_all(mount_point)
         .map_err(|e| format!("failed to create mount point {}: {e}", mount_point.display()))?;
 
-    let cred_path = has_credentials(request).then(|| credentials_path(slug));
+    // Blank credentials mount as entered (no credentials option) and leave a saved
+    // file alone, so a later boot mount from fstab keeps working.
+    let saved_path = credentials_path(slug);
+    let write = persist_credentials_action(request, saved_path.exists()) == CredentialsAction::Write;
+    let cred_path = write.then_some(saved_path);
     mount_share(request, cred_path.as_deref()).map_err(|error| {
         let cleanup = cred_path
             .as_deref()
@@ -633,7 +637,7 @@ fn has_credentials(request: &Request) -> bool {
 
 /// Supplied credentials replace the share's file. Blank ones (the GUI dialog sends
 /// empty strings) are written only if there is no file, so they never wipe a saved
-/// password.
+/// password. Used by `mount` and `persist`.
 fn persist_credentials_action(request: &Request, existing_file: bool) -> CredentialsAction {
     let blank = [&request.username, &request.password]
         .iter()
