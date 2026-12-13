@@ -29,6 +29,67 @@ pub struct Credentials {
     pub domain: String,
 }
 
+/// What the user chose for how a share is mounted: two checkboxes, no free text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareOptions {
+    /// Mount read-only (`ro`).
+    pub read_only: bool,
+    /// Make the files belong to the current user (`uid=`/`gid=`). CIFS only: NFS takes
+    /// ownership from the server.
+    pub as_me: bool,
+}
+
+impl ShareOptions {
+    /// Whether "as my user" means anything for `fs_type`.
+    pub fn offers_as_me(fs_type: &str) -> bool {
+        fs_type == "cifs"
+    }
+
+    /// The `-o` string for the helper's `options` field.
+    pub fn mount_options(self, fs_type: &str, uid: u32, gid: u32) -> String {
+        let mut opts = Vec::new();
+        if self.read_only {
+            opts.push("ro".to_string());
+        }
+        if self.as_me && Self::offers_as_me(fs_type) {
+            opts.push(format!("uid={uid}"));
+            opts.push(format!("gid={gid}"));
+        }
+        opts.join(",")
+    }
+
+    /// The options `mount_point` is mounted with in `proc_mounts`, as far as they are
+    /// these two. Used to keep them when a docked share is made permanent.
+    pub fn from_proc_mounts(proc_mounts: &str, mount_point: &str, uid: u32) -> Self {
+        let options = proc_mounts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let (dir, options) = (fields.nth(1)?, fields.nth(1)?);
+                (dir == mount_point).then_some(options)
+            })
+            .last()
+            .unwrap_or_default();
+        let has = |wanted: &str| options.split(',').any(|o| o == wanted);
+        Self {
+            read_only: has("ro"),
+            as_me: has(&format!("uid={uid}")),
+        }
+    }
+
+    /// The options of `mount_point` as mounted now, or none if it cannot be read.
+    fn of_mounted(mount_point: &str) -> Result<Self> {
+        let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
+        Ok(Self::from_proc_mounts(&proc_mounts, mount_point, current_ids().0))
+    }
+}
+
+/// The real user and group ids of this process.
+fn current_ids() -> (u32, u32) {
+    // SAFETY: getuid and getgid take no arguments and cannot fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
 #[derive(Serialize)]
 struct MountRequest<'a> {
     share_name: &'a str,
@@ -271,7 +332,11 @@ async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> 
 
 /// Mount a network share as a real kernel `cifs`/`nfs` mount at `/mnt/<slug>`, via
 /// the privileged helper.
-pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Result<()> {
+pub async fn mount_share(
+    share: &NetworkShare,
+    creds: Option<Credentials>,
+    chosen: ShareOptions,
+) -> Result<()> {
     let fs_type = require_fs_type(share, "docked system-wide")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
@@ -279,13 +344,15 @@ pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Re
     let mount_point = mount_point_for_slug(&slug);
 
     tracing::info!("Mounting network share {} at {mount_point}", share.uri);
+    let (uid, gid) = current_ids();
+    let options = chosen.mount_options(fs_type, uid, gid);
 
     let request = MountRequest {
         share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
-        options: "",
+        options: &options,
         username: creds.as_ref().map(|c| c.username.as_str()),
         password: creds.as_ref().map(|c| c.password.as_str()),
         domain: creds.as_ref().map(|c| c.domain.as_str()),
@@ -334,6 +401,7 @@ pub async fn set_persistent(
     share: &NetworkShare,
     creds: Option<Credentials>,
     enable: bool,
+    chosen: ShareOptions,
 ) -> Result<DockResult> {
     let fs_type = require_fs_type(share, "permanently docked")?;
     let source = mount_source_from_uri(&share.uri)
@@ -341,13 +409,21 @@ pub async fn set_persistent(
     let slug = share_slug(share)?;
     let mount_point = mount_point_for_slug(&slug);
 
+    // A docked share keeps the options it is mounted with; an undocked one takes the
+    // ones chosen.
+    let chosen = match &share.mount_point {
+        Some(dir) => ShareOptions::of_mounted(&dir.display().to_string())?,
+        None => chosen,
+    };
+    let (uid, gid) = current_ids();
+    let options = chosen.mount_options(fs_type, uid, gid);
     let creds_given = creds.is_some();
     let request = MountRequest {
         share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
-        options: "",
+        options: &options,
         username: creds.as_ref().map(|c| c.username.as_str()),
         password: creds.as_ref().map(|c| c.password.as_str()),
         domain: creds.as_ref().map(|c| c.domain.as_str()),
@@ -364,6 +440,7 @@ pub async fn set_persistent(
             &source,
             fs_type,
             credentials_path.as_deref(),
+            &options,
         )
     });
 
@@ -464,6 +541,28 @@ mod tests {
 
     fn sh(script: &str) -> [&OsStr; 3] {
         [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)]
+    }
+
+    #[test]
+    fn test_share_options_map_to_mount_options() {
+        let opts = |read_only, as_me, fs| ShareOptions { read_only, as_me }.mount_options(fs, 1000, 100);
+        assert_eq!(opts(false, false, "cifs"), "");
+        assert_eq!(opts(true, false, "cifs"), "ro");
+        assert_eq!(opts(false, true, "cifs"), "uid=1000,gid=100");
+        assert_eq!(opts(true, true, "cifs"), "ro,uid=1000,gid=100");
+        // NFS rejects uid=/gid=.
+        assert_eq!(opts(true, true, "nfs"), "ro");
+        assert_eq!(opts(false, true, "nfs"), "");
+    }
+
+    #[test]
+    fn test_share_options_are_read_back_from_proc_mounts() {
+        let mounts = "//nas/a /mnt/a cifs ro,relatime,uid=1000,gid=100 0 0\n\
+                      //nas/b /mnt/b cifs rw,relatime,uid=0,gid=0 0 0\n";
+        let read = |dir| ShareOptions::from_proc_mounts(mounts, dir, 1000);
+        assert_eq!(read("/mnt/a"), ShareOptions { read_only: true, as_me: true });
+        assert_eq!(read("/mnt/b"), ShareOptions::default());
+        assert_eq!(read("/mnt/none"), ShareOptions::default());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
-use crate::network::{self, Credentials, NetworkShare};
+use crate::network::{self, Credentials, NetworkShare, ShareOptions};
 use crate::system::{self, MountedDrive};
 
 #[derive(Clone)]
@@ -122,8 +122,9 @@ impl Item {
         }
     }
 
-    /// Mount it. An SMB share asks for credentials first, over `parent`.
-    pub async fn dock(&self, parent: Option<&gtk::Window>) -> Outcome {
+    /// Mount it. An SMB share asks for credentials first, over `parent`. `options` apply
+    /// to a share only.
+    pub async fn dock(&self, parent: Option<&gtk::Window>, options: ShareOptions) -> Outcome {
         let (target, result) = match self {
             Item::Drive(drive) => {
                 let result = system::mount_drive(drive)
@@ -133,7 +134,7 @@ impl Item {
             }
             Item::Share(share) => {
                 let creds = credentials(share, true, parent).await?;
-                let result = network::mount_share(share, creds)
+                let result = network::mount_share(share, creds, options)
                     .await
                     .map(|()| format!("Docked {}", share.uri));
                 (&share.uri, result)
@@ -168,8 +169,14 @@ impl Item {
     }
 
     /// Turn "permanently dock" on or off. Turning it on for an SMB share asks for
-    /// credentials first, over `parent`.
-    pub async fn set_permanent(&self, enable: bool, parent: Option<&gtk::Window>) -> Outcome {
+    /// credentials first, over `parent`. `options` are the ones to mount an undocked
+    /// share with; a docked one keeps its own.
+    pub async fn set_permanent(
+        &self,
+        enable: bool,
+        parent: Option<&gtk::Window>,
+        options: ShareOptions,
+    ) -> Outcome {
         let result = match self {
             Item::Drive(drive) => {
                 // The fstab entry needs a mount point.
@@ -178,7 +185,7 @@ impl Item {
             }
             Item::Share(share) => {
                 let creds = credentials(share, enable, parent).await?;
-                network::set_persistent(share, creds, enable).await
+                network::set_persistent(share, creds, enable, options).await
             }
         };
         Some(result.map(|done| done.message).map_err(|e| {
