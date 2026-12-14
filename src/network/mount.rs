@@ -11,18 +11,18 @@ use anyhow::{anyhow, Context, Result};
 use libadwaita as adw;
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::future::Future;
 use std::path::PathBuf;
 
 use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
+use crate::network::keyring::Entered;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
 use crate::share_name::{name_hash, slugify, same_source, source_using_slug};
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
 /// longer performing the mount).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
@@ -451,18 +451,6 @@ pub async fn set_persistent(
 #[derive(Debug)]
 pub struct Cancelled;
 
-/// The credentials to run an operation on a share with. `ask` is awaited only when
-/// they are `needed`; `Ok(None)` means they are not.
-pub async fn credentials_for(
-    needed: bool,
-    ask: impl Future<Output = Result<Credentials, Cancelled>>,
-) -> Result<Option<Credentials>, Cancelled> {
-    if !needed {
-        return Ok(None);
-    }
-    ask.await.map(Some)
-}
-
 /// Present a minimal credential-collection dialog (username/domain/password) and
 /// asynchronously return what the user entered.
 ///
@@ -472,11 +460,11 @@ pub async fn credentials_for(
 /// helper (not GVfs) performs the actual mount.
 pub async fn collect_credentials(
     parent: Option<&gtk::Window>,
-) -> Result<Credentials, Cancelled> {
+) -> Result<Entered, Cancelled> {
     use adw::prelude::*;
     use futures::channel::oneshot;
 
-    let (tx, rx) = oneshot::channel::<Option<Credentials>>();
+    let (tx, rx) = oneshot::channel::<Option<Entered>>();
     let tx = std::cell::RefCell::new(Some(tx));
 
     let dialog = adw::AlertDialog::builder()
@@ -496,6 +484,12 @@ pub async fn collect_credentials(
     content_box.append(&username_row);
     content_box.append(&domain_row);
     content_box.append(&password_row);
+    // Off unless the user turns it on: nothing is saved silently.
+    let remember_row = adw::SwitchRow::builder()
+        .title("Remember in keyring")
+        .subtitle("Skip this dialog next time")
+        .build();
+    content_box.append(&remember_row);
 
     dialog.set_extra_child(Some(&content_box));
     dialog.add_response("cancel", "Cancel");
@@ -506,13 +500,17 @@ pub async fn collect_credentials(
     let username_row_c = username_row.clone();
     let domain_row_c = domain_row.clone();
     let password_row_c = password_row.clone();
+    let remember_row_c = remember_row.clone();
 
     dialog.connect_response(None, move |dialog, response| {
         let result = if response == "connect" {
-            Some(Credentials {
-                username: username_row_c.text().to_string(),
-                domain: domain_row_c.text().to_string(),
-                password: password_row_c.text().to_string(),
+            Some(Entered {
+                credentials: Credentials {
+                    username: username_row_c.text().to_string(),
+                    domain: domain_row_c.text().to_string(),
+                    password: password_row_c.text().to_string(),
+                },
+                remember: remember_row_c.is_active(),
             })
         } else {
             None
@@ -618,21 +616,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(code, None);
-    }
-
-    #[test]
-    fn test_cancelling_the_credentials_dialog_is_not_a_guest_mount() {
-        let for_answer = |needed, answer: Result<Credentials, Cancelled>| {
-            glib::MainContext::new().block_on(credentials_for(needed, async { answer }))
-        };
-        let entered = Credentials {
-            username: "ana".to_string(),
-            ..Default::default()
-        };
-
-        assert!(matches!(for_answer(true, Err(Cancelled)), Err(Cancelled)));
-        assert!(matches!(for_answer(true, Ok(entered)), Ok(Some(c)) if c.username == "ana"));
-        assert!(matches!(for_answer(false, Err(Cancelled)), Ok(None)), "never asked");
     }
 
     #[test]
