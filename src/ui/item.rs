@@ -234,7 +234,9 @@ async fn settle<T>(
             result
         }
         (Err(_), Origin::Saved) => match network::keyring::forget(share).await {
-            Ok(()) => result.map_err(|e| e.context("the saved login was removed, you will be asked again")),
+            Ok(()) => result.map_err(|e| {
+                anyhow::anyhow!("{e:#} (the saved login was removed, you will be asked again)")
+            }),
             Err(e) => {
                 tracing::warn!("Could not remove the saved login for {}: {e:#}", share.uri);
                 result
