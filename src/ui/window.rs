@@ -79,6 +79,8 @@ fn claim_row(control: &impl IsA<gtk::Widget>, refresher: &Refresher, key: &str) 
 #[derive(Clone)]
 struct StatusHandle {
     icon: gtk::Image,
+    /// Replaces `icon` while an operation runs.
+    spinner: gtk::Spinner,
     label: gtk::Label,
     /// Copies `snippet`; shown only while the message carries one.
     copy: gtk::Button,
@@ -96,6 +98,7 @@ impl StatusHandle {
             .build();
         let handle = Self {
             icon: gtk::Image::from_icon_name("emblem-ok-symbolic"),
+            spinner: gtk::Spinner::builder().visible(false).valign(gtk::Align::Start).build(),
             label: gtk::Label::new(None),
             copy,
             snippet: Rc::default(),
@@ -109,7 +112,18 @@ impl StatusHandle {
         handle
     }
 
+    /// Show `message` with a spinner until the next message replaces it.
+    fn working(&self, message: &str) {
+        self.show("emblem-ok-symbolic", message, None);
+        self.icon.set_visible(false);
+        self.spinner.set_visible(true);
+        self.spinner.start();
+    }
+
     fn show(&self, icon: &str, message: &str, snippet: Option<String>) {
+        self.spinner.stop();
+        self.spinner.set_visible(false);
+        self.icon.set_visible(true);
         self.icon.set_icon_name(Some(icon));
         self.label.set_label(message);
         self.copy.set_visible(snippet.is_some());
@@ -332,6 +346,7 @@ impl Window {
         status.label.set_hexpand(true);
 
         status_box.append(&status.icon);
+        status_box.append(&status.spinner);
         status_box.append(&status.label);
         status_box.append(&status.copy);
         group.add(&status_box);
@@ -465,6 +480,7 @@ impl Window {
                     let dir = dir.clone();
                     let status = status.clone();
                     let busy = claim_row(button, &refresher, &item.key());
+                    status.working(&format!("Undocking {}\u{2026}", item.title()));
                     glib::spawn_future_local(async move {
                         let _busy = busy;
                         status.report(item.undock(&dir).await);
@@ -552,9 +568,17 @@ impl Window {
             let item = item.clone();
             let status = status.clone();
             let busy = claim_row(check, &refresher, &item.key());
+            status.working(&format!(
+                "{} permanent dock for {}\u{2026}",
+                if enable { "Setting up" } else { "Removing" },
+                item.title()
+            ));
             glib::spawn_future_local(async move {
                 let _busy = busy;
                 let outcome = item.set_permanent(enable, parent.as_ref(), options).await;
+                if outcome.is_none() {
+                    status.set_ok("Cancelled");
+                }
                 if !matches!(outcome, Some(Ok(_))) {
                     revert();
                 }
@@ -617,10 +641,12 @@ impl Window {
         status: StatusHandle,
         busy: Busy,
     ) {
+        status.working(&format!("Docking {}\u{2026}", item.title()));
         glib::spawn_future_local(async move {
             let _busy = busy;
-            if let Some(result) = item.dock(parent.as_ref(), options).await {
-                status.report(result);
+            match item.dock(parent.as_ref(), options).await {
+                Some(result) => status.report(result),
+                None => status.set_ok("Cancelled"),
             }
         });
     }
@@ -691,6 +717,21 @@ mod tests {
             .map(|text| text.to_string())
             .collect();
         (tooltips, (check.is_active(), check.is_sensitive()))
+    }
+
+    #[test]
+    fn test_status_shows_a_spinner_only_while_working() {
+        crate::ui::gtk_test(|| {
+            let status = StatusHandle::new();
+            assert!(!status.spinner.is_visible());
+            status.working("Docking x\u{2026}");
+            assert!(status.spinner.is_visible() && status.spinner.is_spinning());
+            assert!(!status.icon.is_visible());
+            assert_eq!(status.label.label(), "Docking x\u{2026}");
+            status.set_error("bad");
+            assert!(!status.spinner.is_visible() && !status.spinner.is_spinning());
+            assert!(status.icon.is_visible());
+        });
     }
 
     #[test]
