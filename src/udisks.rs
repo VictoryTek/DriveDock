@@ -110,6 +110,75 @@ impl Udisks {
             .map_err(anyhow::Error::new)
     }
 
+    /// Power off the physical drive behind `object` once it is safe to unplug:
+    /// the drive is removable, UDisks2 says it can power off, and no other partition
+    /// of it is still mounted. Returns whether it was powered off.
+    pub async fn power_off_if_removable(&self, object: &Object) -> Result<bool> {
+        let block = object
+            .block()
+            .await
+            .map_err(|e| anyhow!("Not a block device: {e}"))?;
+        let Ok(drive_path) = block.drive().await else {
+            return Ok(false);
+        };
+        // "/" means the block device has no drive (loop devices, etc.).
+        if drive_path.as_str() == "/" {
+            return Ok(false);
+        }
+        let drive = self
+            .client
+            .object(drive_path.clone())
+            .map_err(|e| anyhow!("Invalid object path: {e:?}"))?
+            .drive()
+            .await
+            .map_err(|e| anyhow!("Not a drive: {e}"))?;
+        let removable = drive.removable().await.unwrap_or(false);
+        let media_removable = drive.media_removable().await.unwrap_or(true);
+        let can_power_off = drive.can_power_off().await.unwrap_or(false);
+        let other_mounted = self.other_partition_mounted(&drive_path, object).await;
+        if !should_power_off(removable, media_removable, can_power_off, other_mounted) {
+            return Ok(false);
+        }
+        drive
+            .power_off(HashMap::new())
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(true)
+    }
+
+    /// Whether a block device other than `object` on the drive at `drive_path` is
+    /// mounted. Unknown counts as mounted, so a drive is never powered off blindly.
+    async fn other_partition_mounted(
+        &self,
+        drive_path: &udisks2::zbus::zvariant::OwnedObjectPath,
+        object: &Object,
+    ) -> bool {
+        let Ok(objects) = self.client.object_manager().get_managed_objects().await else {
+            return true;
+        };
+        for (path, _) in objects {
+            if path.as_str() == object.object_path().as_str() {
+                continue;
+            }
+            let other = match self.client.object(path) {
+                Ok(other) => other,
+                Err(e) => match e {},
+            };
+            let Ok(block) = other.block().await else {
+                continue;
+            };
+            if block.drive().await.ok().as_ref() != Some(drive_path) {
+                continue;
+            }
+            if let Ok(fs) = other.filesystem().await {
+                if fs.mount_points().await.map_or(true, |m| !m.is_empty()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Add a `fstab` configuration item for this block device, so it mounts at
     /// `mount_point` on boot (via UDisks2's own privileged helper - Polkit-gated,
     /// no raw file editing).
@@ -209,6 +278,19 @@ impl Udisks {
     }
 }
 
+/// Power off only a removable drive that UDisks2 allows to, with nothing else mounted.
+/// A card reader (`media_removable`) is skipped: its card comes out, and powering the
+/// reader off would leave it gone until a reboot. GNOME's gvfs draws the same line,
+/// so some USB sticks that flag their media as removable are skipped too.
+fn should_power_off(
+    removable: bool,
+    media_removable: bool,
+    can_power_off: bool,
+    other_partition_mounted: bool,
+) -> bool {
+    removable && !media_removable && can_power_off && !other_partition_mounted
+}
+
 /// This block device's `fstab` configuration items.
 async fn fstab_items(block: &BlockProxy<'_>) -> Result<Vec<FstabItem>> {
     let configuration = block
@@ -259,6 +341,15 @@ fn bytes_to_str(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_power_off_needs_every_condition() {
+        assert!(should_power_off(true, false, true, false));
+        assert!(!should_power_off(false, false, true, false));
+        assert!(!should_power_off(true, true, true, false), "card reader");
+        assert!(!should_power_off(true, false, false, false));
+        assert!(!should_power_off(true, false, true, true));
+    }
 
     fn item(dir: &str) -> FstabItem {
         let mut details = HashMap::new();

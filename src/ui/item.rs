@@ -159,7 +159,13 @@ impl Item {
             Item::Drive(drive) => {
                 system::unmount_drive(drive, dir)
                     .await
-                    .map(|()| format!("Undocked {}", dir.display()))
+                    .map(|powered_off| match powered_off {
+                        system::PowerOff::Done => {
+                            format!("Undocked {} and powered off - safe to unplug", dir.display())
+                        }
+                        system::PowerOff::Skipped => format!("Undocked {}", dir.display()),
+                        system::PowerOff::Failed(e) => format!("Undocked {}, but power off failed: {e}", dir.display()),
+                    })
                     .map_err(|e| {
                         failure(format_args!("Failed to undock {}", dir.display()), status, e)
                     })

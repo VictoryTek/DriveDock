@@ -26,8 +26,21 @@ pub async fn mount_drive(drive: &MountedDrive) -> anyhow::Result<String> {
     udisks.mount(&object).await
 }
 
+/// What happened to the physical drive after a successful unmount.
+#[derive(Debug)]
+pub enum PowerOff {
+    /// Powered off: safe to unplug.
+    Done,
+    /// Left on: not a removable drive (or a card reader, or some USB sticks), or
+    /// another partition of it is still mounted.
+    Skipped,
+    /// Powering off failed; the unmount itself succeeded.
+    Failed(anyhow::Error),
+}
+
 /// Unmount `drive` from `mount_point`, unless that is a critical system mount.
-pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::Result<()> {
+/// Removable media is then powered off, so it is safe to unplug.
+pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::Result<PowerOff> {
     tracing::info!("Attempting to unmount: {}", mount_point.display());
 
     if !mount_point.exists() {
@@ -52,7 +65,14 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::
         .map_err(|e| unmount_error(e, mount_point))?;
 
     tracing::info!("Successfully unmounted: {}", mount_point.display());
-    Ok(())
+    Ok(match udisks.power_off_if_removable(&object).await {
+        Ok(true) => PowerOff::Done,
+        Ok(false) => PowerOff::Skipped,
+        Err(e) => {
+            tracing::warn!("Power off after unmount failed: {e}");
+            PowerOff::Failed(e)
+        }
+    })
 }
 
 /// The user-facing error for a failed unmount, chosen by the UDisks2 D-Bus error
