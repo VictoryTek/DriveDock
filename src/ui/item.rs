@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use crate::dock::DockResult;
-use crate::network::{self, Credentials, NetworkShare, ShareOptions};
+use crate::network::{self, Login, NetworkShare, Origin, ShareOptions};
 use crate::system::{self, MountedDrive};
 
 #[derive(Clone)]
@@ -134,10 +134,12 @@ impl Item {
                 (&drive.device, result)
             }
             Item::Share(share) => {
-                let creds = credentials(share, true, parent).await?;
+                let login = login(share, true, parent).await?;
+                let creds = login.as_ref().map(|l| l.credentials.clone());
                 let result = network::mount_share(share, creds, options)
                     .await
                     .map(|()| format!("Docked {}", share.uri));
+                let result = settle(share, login, result).await;
                 (&share.uri, result)
             }
         };
@@ -185,8 +187,10 @@ impl Item {
                 system::set_permanent(drive, dir, enable).await
             }
             Item::Share(share) => {
-                let creds = credentials(share, enable, parent).await?;
-                network::set_persistent(share, creds, enable, options).await
+                let login = login(share, enable, parent).await?;
+                let creds = login.as_ref().map(|l| l.credentials.clone());
+                let result = network::set_persistent(share, creds, enable, options).await;
+                settle(share, login, result).await
             }
         };
         Some(result.map_err(|e| {
@@ -199,16 +203,47 @@ impl Item {
     }
 }
 
-/// The credentials to mount or persist `share` with: asked for, over `parent`, only
-/// when the share is SMB and `wanted`. `None` if the user cancels.
-async fn credentials(
+/// The login to mount or persist `share` with: the saved one, else asked for over
+/// `parent`, only when the share is SMB and `wanted`. `None` if the user cancels.
+async fn login(
     share: &NetworkShare,
     wanted: bool,
     parent: Option<&gtk::Window>,
-) -> Option<Option<Credentials>> {
+) -> Option<Option<Login>> {
     let needed = wanted && share.protocol == "SMB";
+    let saved = async { network::keyring::saved(share).await };
     let ask = network::collect_credentials(parent);
-    network::credentials_for(needed, ask).await.ok()
+    network::keyring::login_for(needed, saved, ask).await.ok()
+}
+
+/// Act on how an operation using `login` went: save a typed login the user asked to
+/// remember once it worked, and drop a saved one that failed, so the next try asks.
+async fn settle<T>(
+    share: &NetworkShare,
+    login: Option<Login>,
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let Some(login) = login else {
+        return result;
+    };
+    match (&result, login.origin) {
+        (Ok(_), Origin::Typed { remember: true }) => {
+            if let Err(e) = network::keyring::remember(share, &login.credentials).await {
+                tracing::warn!("Could not remember the login for {}: {e:#}", share.uri);
+            }
+            result
+        }
+        (Err(_), Origin::Saved) => match network::keyring::forget(share).await {
+            Ok(()) => result.map_err(|e| {
+                anyhow::anyhow!("{e:#} (the saved login was removed, you will be asked again)")
+            }),
+            Err(e) => {
+                tracing::warn!("Could not remove the saved login for {}: {e:#}", share.uri);
+                result
+            }
+        },
+        _ => result,
+    }
 }
 
 /// Log a failed operation, and word it for the Status section.
