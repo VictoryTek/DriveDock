@@ -128,7 +128,11 @@ impl Udisks {
             .drive()
             .await
             .map_err(|e| anyhow!("Not a drive: {e}"))?;
-        let removable = drive.removable().await.unwrap_or(false);
+        // A card reader is removable too, but its media is what comes out, and
+        // powering the reader off would leave it gone until a reboot (GNOME's gvfs
+        // makes the same distinction).
+        let removable = drive.removable().await.unwrap_or(false)
+            && !drive.media_removable().await.unwrap_or(true);
         let can_power_off = drive.can_power_off().await.unwrap_or(false);
         let other_mounted = self.other_partition_mounted(&drive_path, object).await;
         if !should_power_off(removable, can_power_off, other_mounted) {
@@ -137,7 +141,7 @@ impl Udisks {
         drive
             .power_off(HashMap::new())
             .await
-            .map_err(|e| anyhow!("Power off failed: {e}"))?;
+            .map_err(|e| anyhow!("{e}"))?;
         Ok(true)
     }
 
@@ -263,7 +267,7 @@ impl Udisks {
     }
 }
 
-/// Power off only removable media that UDisks2 allows to, with nothing else mounted.
+/// Power off only a removable drive (not a card reader) that UDisks2 allows to, with nothing else mounted.
 fn should_power_off(removable: bool, can_power_off: bool, other_partition_mounted: bool) -> bool {
     removable && can_power_off && !other_partition_mounted
 }
