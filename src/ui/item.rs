@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+use crate::dock::DockResult;
 use crate::network::{self, Credentials, NetworkShare, ShareOptions};
 use crate::system::{self, MountedDrive};
 
@@ -176,7 +177,7 @@ impl Item {
         enable: bool,
         parent: Option<&gtk::Window>,
         options: ShareOptions,
-    ) -> Outcome {
+    ) -> Option<Result<DockResult, String>> {
         let result = match self {
             Item::Drive(drive) => {
                 // The fstab entry needs a mount point.
@@ -188,7 +189,7 @@ impl Item {
                 network::set_persistent(share, creds, enable, options).await
             }
         };
-        Some(result.map(|done| done.message).map_err(|e| {
+        Some(result.map_err(|e| {
             failure(
                 "Failed to toggle permanent dock",
                 "Failed to update permanent dock",

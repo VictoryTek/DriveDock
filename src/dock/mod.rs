@@ -24,6 +24,8 @@ pub fn detect_os() -> Os {
 /// status message for display in the UI's Status section.
 pub struct DockResult {
     pub message: String,
+    /// The part of `message` to copy, when there is one: the NixOS config snippet.
+    pub snippet: Option<String>,
 }
 
 /// The status message after toggling "permanently dock", for local drives and network
@@ -32,21 +34,22 @@ pub fn status_message(
     os: Os,
     enable: bool,
     mount_point: &str,
-    nixos_snippet: impl FnOnce() -> String,
-) -> String {
+    nixos_snippet: impl FnOnce() -> DockResult,
+) -> DockResult {
+    let plain = |message: String| DockResult { message, snippet: None };
     match (os, enable) {
         (Os::NixOs, true) => nixos_snippet(),
-        (Os::NixOs, false) => format!(
+        (Os::NixOs, false) => plain(format!(
             "\"{mount_point}\" will no longer mount automatically after a plain reboot. \
              If you added a `fileSystems.\"{mount_point}\"` block to your NixOS configuration, \
              remove it there too and run nixos-rebuild for the change to fully take effect."
-        ),
-        (Os::OtherLinux, true) => format!(
+        )),
+        (Os::OtherLinux, true) => plain(format!(
             "\"{mount_point}\" will now mount automatically at boot (fstab entry added)."
-        ),
-        (Os::OtherLinux, false) => format!(
+        )),
+        (Os::OtherLinux, false) => plain(format!(
             "\"{mount_point}\" will no longer mount automatically at boot (fstab entry removed)."
-        ),
+        )),
     }
 }
 
@@ -56,8 +59,15 @@ mod tests {
 
     #[test]
     fn test_status_message() {
-        let message = |os, enable| status_message(os, enable, "/mnt/media", || "snippet".into());
+        let message = |os, enable| status_message(os, enable, "/mnt/media", || DockResult {
+                message: "snippet".into(),
+                snippet: Some("snippet".into()),
+            });
 
+        assert_eq!(message(Os::NixOs, true).snippet.as_deref(), Some("snippet"));
+        assert_eq!(message(Os::NixOs, false).snippet, None);
+        assert_eq!(message(Os::OtherLinux, true).snippet, None);
+        let message = |os, enable| message(os, enable).message;
         assert_eq!(message(Os::NixOs, true), "snippet");
         assert_eq!(
             message(Os::NixOs, false),

@@ -431,7 +431,7 @@ pub async fn set_persistent(
 
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
-    let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
+    let result = dock::status_message(dock::detect_os(), enable, &mount_point, || {
         // Only a share mounted with credentials has a file; NFS gets none.
         let credentials_path =
             creds_given.then(|| format!("/etc/drivedock/credentials/{slug}.cred"));
@@ -444,7 +444,7 @@ pub async fn set_persistent(
         )
     });
 
-    Ok(DockResult { message })
+    Ok(result)
 }
 
 /// The user dismissed the credentials dialog, so the operation must not run.
