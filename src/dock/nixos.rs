@@ -72,27 +72,47 @@ pub fn network_config_snippet_message(
 ) -> DockResult {
     // The share name comes from the server, so keep it from ending the Nix string or
     // starting an interpolation. The other values are built by DriveDock.
-    let source = source
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace("${", "\\${");
+    let escape = |text: &str| {
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace("${", "\\${")
+    };
+    let source = escape(source);
+    // The option's default mount point is `/mnt/<name>`; name the entry after it.
+    let (name, explicit_mount_point) = match mount_point.strip_prefix("/mnt/") {
+        Some(name) if !name.is_empty() && !name.contains('/') => (name, false),
+        _ => (mount_point.rsplit('/').next().unwrap_or("share"), true),
+    };
+    let name = escape(name);
+    let mount_point_line = if explicit_mount_point {
+        format!("  mountPoint = \"{}\";\n", escape(mount_point))
+    } else {
+        String::new()
+    };
     let credentials = credentials_path
-        .map(|path| format!("\"credentials={path}\" "))
+        .map(|path| format!("  credentialsFile = \"{}\";\n", escape(path)))
         .unwrap_or_default();
-    // `options` is DriveDock's own `ro,uid=N,gid=N`, so it needs no escaping.
+    // `options` is DriveDock's own `ro,uid=N,gid=N`, so it needs no escaping. The module
+    // adds `_netdev`, `nofail`, `nosuid` and `nodev` itself.
     let chosen: String = options
         .split(',')
         .filter(|o| !o.is_empty())
         .map(|o| format!("\"{o}\" "))
         .collect();
+    let options_line = if chosen.is_empty() {
+        String::new()
+    } else {
+        format!("  options = [ {}];\n", chosen)
+    };
     guidance(
         format!(
             "\"{mount_point}\" will not mount automatically yet. This is NixOS: /etc/fstab is \
              generated from your configuration and DriveDock does not edit it, so add this to \
-             your NixOS configuration and run nixos-rebuild:"
+             your NixOS configuration (it needs `programs.drivedock.enable = true;`) and run \
+             nixos-rebuild:"
         ),
         format!(
-            "fileSystems.\"{mount_point}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n  options = [ {credentials}{chosen}\"_netdev\" \"nofail\" \"nosuid\" \"nodev\" ];\n}};"
+            "programs.drivedock.shares.\"{name}\" = {{\n  device = \"{source}\";\n  fsType = \"{fs_type}\";\n{mount_point_line}{credentials}{options_line}}};"
         ),
     )
 }
@@ -127,22 +147,30 @@ mod tests {
         .message;
         assert!(msg.contains("/mnt/media-fileserver"));
         assert!(msg.contains("//fileserver/media"));
-        assert!(msg.contains("credentials=/etc/drivedock/credentials/media-fileserver.cred"));
-        assert!(msg.contains(r#""_netdev" "nofail" "nosuid" "nodev" ];"#));
-        assert!(msg.contains("fileSystems"));
+        assert!(msg.contains(r#"credentialsFile = "/etc/drivedock/credentials/media-fileserver.cred";"#));
+        assert!(msg.contains(r#"programs.drivedock.shares."media-fileserver" = {"#));
+        assert!(!msg.contains("mountPoint ="), "default mount point is implied");
+        assert!(!msg.contains("_netdev"), "the module adds the hardening options");
     }
 
     #[test]
     fn test_network_config_snippet_without_credentials_file_names_none() {
         let msg = network_config_snippet_message("/mnt/nas", "nas:/export", "nfs", None, "").message;
         assert!(!msg.contains("credentials"));
-        assert!(msg.contains(r#"options = [ "_netdev" "nofail" "nosuid" "nodev" ];"#));
+        assert!(!msg.contains("options"));
+    }
+
+    #[test]
+    fn test_network_config_snippet_names_an_unusual_mount_point() {
+        let msg = network_config_snippet_message("/srv/nas", "nas:/x", "nfs", None, "").message;
+        assert!(msg.contains(r#"programs.drivedock.shares."nas" = {"#));
+        assert!(msg.contains(r#"mountPoint = "/srv/nas";"#));
     }
 
     #[test]
     fn test_network_config_snippet_includes_chosen_options() {
         let msg = network_config_snippet_message("/mnt/nas", "//nas/x", "cifs", None, "ro,uid=1000,gid=100").message;
-        assert!(msg.contains(r#"options = [ "ro" "uid=1000" "gid=100" "_netdev""#));
+        assert!(msg.contains(r#"options = [ "ro" "uid=1000" "gid=100" ];"#));
     }
 
     #[test]
@@ -171,7 +199,7 @@ mod tests {
 
         let net = network_config_snippet_message("/mnt/nas", "//nas/x", "cifs", Some("/etc/x.cred"), "");
         let snippet = net.snippet.expect("network guidance has a snippet");
-        assert!(snippet.starts_with("fileSystems.\"/mnt/nas\" = {"));
+        assert!(snippet.starts_with("programs.drivedock.shares.\"nas\" = {"));
         assert!(net.message.ends_with(&snippet));
     }
 }
