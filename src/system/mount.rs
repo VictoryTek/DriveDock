@@ -181,9 +181,9 @@ pub async fn set_permanent(
     };
 
     if enable {
-        dock::fstab::add_entry(&udisks, &object, &mount_point, &drive.fs_type, PERMANENT_OPTIONS).await?;
+        udisks.add_fstab_entry(&object, &mount_point, &drive.fs_type, PERMANENT_OPTIONS).await?;
     } else {
-        dock::fstab::remove_entry(&udisks, &object).await?;
+        udisks.remove_fstab_entry(&object).await?;
     }
 
     let uuid = udisks.uuid_for(&object).await;

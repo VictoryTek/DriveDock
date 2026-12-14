@@ -1,4 +1,3 @@
-pub mod fstab;
 pub mod nixos;
 
 use std::path::Path;
