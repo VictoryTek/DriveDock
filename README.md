@@ -51,6 +51,19 @@ On NixOS, consume the flake's `nixosModules.default` from your own configuration
 (e.g. a flake input named `drivedock`) and set `programs.drivedock.enable = true;` -
 this also enables the `udisks2` and `gvfs` system services DriveDock depends on.
 
+To mount network shares declaratively (they survive `nixos-rebuild`), declare them:
+
+```nix
+programs.drivedock.shares.media = {
+  device = "//nas/media";   # or "nas:/export" for nfs
+  fsType = "cifs";
+  credentialsFile = "/etc/drivedock/credentials/media.cred"; # cifs only, outside the Nix store
+};
+```
+
+The share mounts at `/mnt/<name>` (override with `mountPoint`) with `_netdev`, `nofail`,
+`nosuid`, `nodev`.
+
 For detailed build/dev instructions (including the native `cargo build` path), see
 [docs/BUILDING.md](docs/BUILDING.md).
 
