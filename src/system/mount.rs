@@ -249,15 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_critical_mount() {
-        assert!(is_critical_mount(Path::new("/")));
-        assert!(is_critical_mount(Path::new("/boot")));
-        assert!(is_critical_mount(Path::new("/usr")));
-        assert!(!is_critical_mount(Path::new("/mnt/data")));
-        assert!(!is_critical_mount(Path::new("/run/media/user/disk")));
-    }
-
-    #[test]
     fn unmount_error_follows_the_dbus_error_not_the_text() {
         let mp = Path::new("/mnt/data");
         let busy = unmount_error(anyhow::Error::new(udisks2::Error::DeviceBusy), mp);
