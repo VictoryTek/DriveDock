@@ -2,7 +2,7 @@
 //!
 //! On NixOS, `/etc/fstab` is fully regenerated from the `fileSystems` module option
 //! on every `nixos-rebuild switch`/`boot` - a runtime UDisks2 fstab write (see
-//! `crate::dock::fstab`) survives a plain reboot but is silently wiped on the next
+//! `Udisks::add_fstab_entry`) survives a plain reboot but is silently wiped on the next
 //! rebuild. DriveDock cannot durably persist a mount across a rebuild from a running
 //! GUI app; the technically honest behavior is to say so and hand the user the exact
 //! declarative config snippet to add themselves.

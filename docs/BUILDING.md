@@ -101,7 +101,6 @@ src/
 │                        # and spawns `pkexec drivedock-mount-helper` (see below)
 ├── dock/
 │   ├── mod.rs         # OS detection (NixOS vs. other Linux) + permanent-dock status messages
-│   ├── fstab.rs        # Local drive fstab persistence via UDisks2
 │   └── nixos.rs        # NixOS `fileSystems` config-snippet guidance text (local drives
 │                        # and network shares)
 ├── udisks.rs          # Thin wrapper around the `udisks2` D-Bus client crate
