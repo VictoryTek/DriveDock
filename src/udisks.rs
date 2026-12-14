@@ -301,3 +301,17 @@ fn bytes_to_str(bytes: &[u8]) -> String {
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     String::from_utf8_lossy(trimmed).to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_power_off_needs_every_condition() {
+        assert!(should_power_off(true, false, true, false));
+        assert!(!should_power_off(false, false, true, false));
+        assert!(!should_power_off(true, true, true, false), "card reader");
+        assert!(!should_power_off(true, false, false, false));
+        assert!(!should_power_off(true, false, true, true));
+    }
+}
