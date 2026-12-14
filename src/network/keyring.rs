@@ -58,6 +58,15 @@ fn attributes(share: &NetworkShare) -> Result<[(&'static str, String); 2]> {
     Ok([("application", "drivedock".to_string()), ("source", source.to_lowercase())])
 }
 
+/// The keyring, unlocked (this may prompt the user) so items can be read and written.
+async fn open() -> Result<oo7::Keyring> {
+    let keyring = oo7::Keyring::new().await.context("opening the keyring")?;
+    if keyring.is_locked().await.context("checking the keyring")? {
+        keyring.unlock().await.context("unlocking the keyring")?;
+    }
+    Ok(keyring)
+}
+
 fn encode(credentials: &Credentials) -> Result<String> {
     Ok(serde_json::to_string(credentials)?)
 }
@@ -80,7 +89,7 @@ pub async fn saved(share: &NetworkShare) -> Option<Credentials> {
 
 async fn find(share: &NetworkShare) -> Result<Option<Credentials>> {
     let attributes = attributes(share)?;
-    let keyring = oo7::Keyring::new().await.context("opening the keyring")?;
+    let keyring = open().await?;
     let items = keyring.search_items(&attributes).await.context("searching the keyring")?;
     let Some(item) = items.first() else {
         return Ok(None);
@@ -93,7 +102,7 @@ async fn find(share: &NetworkShare) -> Result<Option<Credentials>> {
 /// Save `credentials` for `share`, replacing an earlier one.
 pub async fn remember(share: &NetworkShare, credentials: &Credentials) -> Result<()> {
     let attributes = attributes(share)?;
-    let keyring = oo7::Keyring::new().await.context("opening the keyring")?;
+    let keyring = open().await?;
     let label = format!("DriveDock: {}", share.uri);
     keyring
         .create_item(&label, &attributes, oo7::Secret::text(encode(credentials)?), true)
@@ -104,7 +113,7 @@ pub async fn remember(share: &NetworkShare, credentials: &Credentials) -> Result
 /// Remove the login saved for `share`, if any.
 pub async fn forget(share: &NetworkShare) -> Result<()> {
     let attributes = attributes(share)?;
-    let keyring = oo7::Keyring::new().await.context("opening the keyring")?;
+    let keyring = open().await?;
     keyring.delete(&attributes).await.context("removing the saved login")
 }
 
