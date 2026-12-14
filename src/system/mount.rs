@@ -31,7 +31,8 @@ pub async fn mount_drive(drive: &MountedDrive) -> anyhow::Result<String> {
 pub enum PowerOff {
     /// Powered off: safe to unplug.
     Done,
-    /// Left on: not removable, or another partition of it is still mounted.
+    /// Left on: not a removable drive (or a card reader, or some USB sticks), or
+    /// another partition of it is still mounted.
     Skipped,
     /// Powering off failed; the unmount itself succeeded.
     Failed(anyhow::Error),

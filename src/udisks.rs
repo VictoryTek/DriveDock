@@ -128,14 +128,11 @@ impl Udisks {
             .drive()
             .await
             .map_err(|e| anyhow!("Not a drive: {e}"))?;
-        // A card reader is removable too, but its media is what comes out, and
-        // powering the reader off would leave it gone until a reboot (GNOME's gvfs
-        // makes the same distinction).
-        let removable = drive.removable().await.unwrap_or(false)
-            && !drive.media_removable().await.unwrap_or(true);
+        let removable = drive.removable().await.unwrap_or(false);
+        let media_removable = drive.media_removable().await.unwrap_or(true);
         let can_power_off = drive.can_power_off().await.unwrap_or(false);
         let other_mounted = self.other_partition_mounted(&drive_path, object).await;
-        if !should_power_off(removable, can_power_off, other_mounted) {
+        if !should_power_off(removable, media_removable, can_power_off, other_mounted) {
             return Ok(false);
         }
         drive
@@ -267,9 +264,17 @@ impl Udisks {
     }
 }
 
-/// Power off only a removable drive (not a card reader) that UDisks2 allows to, with nothing else mounted.
-fn should_power_off(removable: bool, can_power_off: bool, other_partition_mounted: bool) -> bool {
-    removable && can_power_off && !other_partition_mounted
+/// Power off only a removable drive that UDisks2 allows to, with nothing else mounted.
+/// A card reader (`media_removable`) is skipped: its card comes out, and powering the
+/// reader off would leave it gone until a reboot. GNOME's gvfs draws the same line,
+/// so some USB sticks that flag their media as removable are skipped too.
+fn should_power_off(
+    removable: bool,
+    media_removable: bool,
+    can_power_off: bool,
+    other_partition_mounted: bool,
+) -> bool {
+    removable && !media_removable && can_power_off && !other_partition_mounted
 }
 
 /// This block device's `fstab` configuration items.
