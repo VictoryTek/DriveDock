@@ -106,6 +106,74 @@ impl Udisks {
             .map_err(anyhow::Error::new)
     }
 
+    /// Power off the physical drive behind `object` once it is safe to unplug:
+    /// the drive is removable, UDisks2 says it can power off, and no other partition
+    /// of it is still mounted. Returns whether it was powered off.
+    pub async fn power_off_if_removable(&self, object: &Object) -> Result<bool> {
+        let block = object
+            .block()
+            .await
+            .map_err(|e| anyhow!("Not a block device: {e}"))?;
+        let Ok(drive_path) = block.drive().await else {
+            return Ok(false);
+        };
+        // "/" means the block device has no drive (loop devices, etc.).
+        if drive_path.as_str() == "/" {
+            return Ok(false);
+        }
+        let drive = self
+            .client
+            .object(drive_path.clone())
+            .map_err(|e| anyhow!("Invalid object path: {e:?}"))?
+            .drive()
+            .await
+            .map_err(|e| anyhow!("Not a drive: {e}"))?;
+        let removable = drive.removable().await.unwrap_or(false);
+        let can_power_off = drive.can_power_off().await.unwrap_or(false);
+        let other_mounted = self.other_partition_mounted(&drive_path, object).await;
+        if !should_power_off(removable, can_power_off, other_mounted) {
+            return Ok(false);
+        }
+        drive
+            .power_off(HashMap::new())
+            .await
+            .map_err(|e| anyhow!("Power off failed: {e}"))?;
+        Ok(true)
+    }
+
+    /// Whether a block device other than `object` on the drive at `drive_path` is
+    /// mounted. Unknown counts as mounted, so a drive is never powered off blindly.
+    async fn other_partition_mounted(
+        &self,
+        drive_path: &udisks2::zbus::zvariant::OwnedObjectPath,
+        object: &Object,
+    ) -> bool {
+        let Ok(objects) = self.client.object_manager().get_managed_objects().await else {
+            return true;
+        };
+        for (path, _) in objects {
+            if path.as_str() == object.object_path().as_str() {
+                continue;
+            }
+            let other = match self.client.object(path) {
+                Ok(other) => other,
+                Err(e) => match e {},
+            };
+            let Ok(block) = other.block().await else {
+                continue;
+            };
+            if block.drive().await.ok().as_ref() != Some(drive_path) {
+                continue;
+            }
+            if let Ok(fs) = other.filesystem().await {
+                if fs.mount_points().await.map_or(true, |m| !m.is_empty()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Add a `fstab` configuration item for this block device, so it mounts at
     /// `mount_point` on boot (via UDisks2's own privileged helper - Polkit-gated,
     /// no raw file editing).
@@ -193,6 +261,11 @@ impl Udisks {
         let block = object.block().await.ok()?;
         block.id_uuid().await.ok().filter(|u| !u.is_empty())
     }
+}
+
+/// Power off only removable media that UDisks2 allows to, with nothing else mounted.
+fn should_power_off(removable: bool, can_power_off: bool, other_partition_mounted: bool) -> bool {
+    removable && can_power_off && !other_partition_mounted
 }
 
 /// This block device's `fstab` configuration items.

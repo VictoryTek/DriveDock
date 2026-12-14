@@ -27,7 +27,14 @@ pub async fn mount_drive(drive: &MountedDrive) -> anyhow::Result<String> {
 }
 
 /// Unmount `drive` from `mount_point`, unless that is a critical system mount.
-pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::Result<()> {
+/// Removable media is then powered off, so it is safe to unplug. The outer result
+/// is the unmount. The inner one is the power off: `Ok(true)` powered off,
+/// `Ok(false)` left on (not removable, or another partition is mounted), `Err`
+/// it failed - the unmount itself succeeded in all three.
+pub async fn unmount_drive(
+    drive: &MountedDrive,
+    mount_point: &Path,
+) -> anyhow::Result<anyhow::Result<bool>> {
     tracing::info!("Attempting to unmount: {}", mount_point.display());
 
     if !mount_point.exists() {
@@ -52,7 +59,11 @@ pub async fn unmount_drive(drive: &MountedDrive, mount_point: &Path) -> anyhow::
         .map_err(|e| unmount_error(e, mount_point))?;
 
     tracing::info!("Successfully unmounted: {}", mount_point.display());
-    Ok(())
+    let powered_off = udisks.power_off_if_removable(&object).await;
+    if let Err(e) = &powered_off {
+        tracing::warn!("Power off after unmount failed: {e}");
+    }
+    Ok(powered_off)
 }
 
 /// The user-facing error for a failed unmount, chosen by the UDisks2 D-Bus error
