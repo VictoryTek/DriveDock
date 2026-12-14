@@ -67,12 +67,14 @@ impl NetworkShare {
 /// not find. Each share's `mount_point` is then found against a live `/proc/mounts`
 /// snapshot, and its `persisted` flag against `/etc/fstab`. Network mounts directly under
 /// `/mnt/` that no share accounts for are listed too, so they can be undocked.
-pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkShare>> {
+pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<NetworkScan> {
+    let mut problems = Vec::new();
     let mut shares: Vec<NetworkShare> = match enumerate_network_root().await {
         Ok(discovered) => discovered,
         Err(e) => {
-            // gvfsd-network may not be running/installed - not fatal, just log.
+            // gvfsd-network may not be running/installed - not fatal, but say so.
             tracing::warn!("Failed to enumerate network:/// (is gvfs-daemons running?): {e}");
+            problems.push(format!("Could not browse the network (is gvfs-daemons running?): {e}"));
             Vec::new()
         }
     };
@@ -82,21 +84,44 @@ pub async fn scan_network_shares(typed: &[NetworkShare]) -> Result<Vec<NetworkSh
     });
     add_typed_shares(&mut shares, typed);
 
-    if let Ok(proc_mounts) = read_proc_mounts() {
-        for share in &mut shares {
-            share.mount_point = network_mount_point(&proc_mounts, &share.uri);
-        }
-        add_unlisted_mounts(&mut shares, &proc_mounts);
-    } else {
-        tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted");
-    }
+    problems.extend(add_mount_state(&mut shares, read_proc_mounts()));
 
     for share in &mut shares {
         share.persisted = is_persisted(&fstab, share);
     }
 
     tracing::info!("Found {} network shares", shares.len());
-    Ok(shares)
+    Ok(NetworkScan { shares, problems })
+}
+
+/// The result of a network scan: the shares found, and what went wrong on the way
+/// (worded for the user). A problem does not stop the scan, so the list may be partial.
+#[derive(Debug)]
+pub struct NetworkScan {
+    pub shares: Vec<NetworkShare>,
+    pub problems: Vec<String>,
+}
+
+/// Fill in each share's `mount_point` from a `/proc/mounts` read, and list the
+/// unaccounted-for mounts. Returns the problem if the read failed; every share then
+/// shows as unmounted.
+fn add_mount_state(
+    shares: &mut Vec<NetworkShare>,
+    proc_mounts: std::io::Result<String>,
+) -> Option<String> {
+    match proc_mounts {
+        Ok(proc_mounts) => {
+            for share in shares.iter_mut() {
+                share.mount_point = network_mount_point(&proc_mounts, &share.uri);
+            }
+            add_unlisted_mounts(shares, &proc_mounts);
+            None
+        }
+        Err(e) => {
+            tracing::warn!("Failed to read /proc/mounts; assuming all shares are unmounted: {e}");
+            Some(format!("Could not read /proc/mounts, so mounted shares show as unmounted: {e}"))
+        }
+    }
 }
 
 /// Add the typed shares that are not listed already.
@@ -424,6 +449,20 @@ mod tests {
         );
         assert_eq!(shares[1].protocol, "SMB");
         assert_eq!(shares[2].protocol, "NFS");
+    }
+
+    #[test]
+    fn test_unreadable_proc_mounts_is_reported() {
+        let mut shares = vec![share_from_address("smb://nas/media").unwrap()];
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let problem = add_mount_state(&mut shares, Err(err)).expect("a problem");
+        assert!(problem.contains("/proc/mounts"), "{problem}");
+        assert_eq!(shares.len(), 1);
+        assert!(shares[0].mount_point.is_none());
+
+        let ok = add_mount_state(&mut shares, Ok("//nas/media /mnt/media cifs rw 0 0\n".into()));
+        assert!(ok.is_none());
+        assert_eq!(shares[0].mount_point, Some(PathBuf::from("/mnt/media")));
     }
 
     #[test]
