@@ -187,11 +187,9 @@ pub async fn set_permanent(
     }
 
     let uuid = udisks.uuid_for(&object).await;
-    let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
+    Ok(dock::status_message(dock::detect_os(), enable, &mount_point, || {
         dock::nixos::config_snippet_message(&mount_point, &drive.fs_type, PERMANENT_OPTIONS, uuid.as_deref())
-    });
-
-    Ok(DockResult { message })
+    }))
 }
 
 #[cfg(test)]

@@ -7,9 +7,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::dock::DockResult;
 use crate::network;
 use crate::system;
-use crate::ui::connect::address_dialog;
+use crate::ui::connect::{address_dialog, share_option_checks};
 use crate::ui::item::{Item, State};
 use crate::ui::refresh::{Busy, DriveRows, Refresher};
 
@@ -27,6 +28,18 @@ const REFRESH_DELAY: Duration = Duration::from_millis(500);
 ///    config-snippet guidance when relevant.
 pub struct Window {
     pub window: adw::ApplicationWindow,
+}
+
+thread_local! {
+    /// The options ticked on each share row, by row key. Rows are rebuilt on every
+    /// refresh, so the choice lives here rather than in the row.
+    static CHOSEN: RefCell<std::collections::HashMap<String, Rc<Cell<network::ShareOptions>>>> =
+        RefCell::default();
+}
+
+/// The options ticked for the row `key`, shared by every rebuild of that row.
+fn chosen_options(key: &str) -> Rc<Cell<network::ShareOptions>> {
+    CHOSEN.with(|all| all.borrow_mut().entry(key.to_string()).or_default().clone())
 }
 
 /// Call `on_toggle` when a "permanently dock" box is ticked or unticked, handing it
@@ -67,17 +80,56 @@ fn claim_row(control: &impl IsA<gtk::Widget>, refresher: &Refresher, key: &str) 
 struct StatusHandle {
     icon: gtk::Image,
     label: gtk::Label,
+    /// Copies `snippet`; shown only while the message carries one.
+    copy: gtk::Button,
+    snippet: Rc<RefCell<Option<String>>>,
 }
 
 impl StatusHandle {
-    fn set_ok(&self, message: &str) {
-        self.icon.set_icon_name(Some("emblem-ok-symbolic"));
+    fn new() -> Self {
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy the NixOS config snippet")
+            .valign(gtk::Align::Start)
+            .css_classes(["flat"])
+            .visible(false)
+            .build();
+        let handle = Self {
+            icon: gtk::Image::from_icon_name("emblem-ok-symbolic"),
+            label: gtk::Label::new(None),
+            copy,
+            snippet: Rc::default(),
+        };
+        let snippet = handle.snippet.clone();
+        handle.copy.connect_clicked(move |button| {
+            if let Some(text) = snippet.borrow().as_deref() {
+                button.clipboard().set_text(text);
+            }
+        });
+        handle
+    }
+
+    fn show(&self, icon: &str, message: &str, snippet: Option<String>) {
+        self.icon.set_icon_name(Some(icon));
         self.label.set_label(message);
+        self.copy.set_visible(snippet.is_some());
+        *self.snippet.borrow_mut() = snippet;
+    }
+
+    fn set_ok(&self, message: &str) {
+        self.show("emblem-ok-symbolic", message, None);
     }
 
     fn set_error(&self, message: &str) {
-        self.icon.set_icon_name(Some("dialog-error-symbolic"));
-        self.label.set_label(message);
+        self.show("dialog-error-symbolic", message, None);
+    }
+
+    /// Report a finished "permanently dock" toggle, with a copy button for its snippet.
+    fn report_dock(&self, result: Result<DockResult, String>) {
+        match result {
+            Ok(done) => self.show("emblem-ok-symbolic", &done.message, done.snippet),
+            Err(message) => self.set_error(&message),
+        }
     }
 
     fn report(&self, result: Result<String, String>) {
@@ -201,8 +253,8 @@ impl Window {
             let status = status.clone();
             let parent = button.root().and_downcast::<gtk::Window>();
             let dock_parent = parent.clone();
-            let (dialog, _) = address_dialog(move |share| {
-                Self::connect_share(share, &typed, &refresher, dock_parent.clone(), &status);
+            let (dialog, _) = address_dialog(move |share, options| {
+                Self::connect_share(share, options, &typed, &refresher, dock_parent.clone(), &status);
             });
             dialog.present(parent.as_ref());
         });
@@ -269,22 +321,22 @@ impl Window {
             .margin_end(8)
             .build();
 
-        let icon = gtk::Image::from_icon_name("emblem-ok-symbolic");
-        icon.set_valign(gtk::Align::Start);
+        let status = StatusHandle::new();
+        status.icon.set_valign(gtk::Align::Start);
+        status
+            .label
+            .set_label("Ready \u{2014} DriveDock is ready to manage your drives and shares");
+        status.label.set_wrap(true);
+        status.label.set_xalign(0.0);
+        status.label.set_selectable(true);
+        status.label.set_hexpand(true);
 
-        let label = gtk::Label::builder()
-            .label("Ready \u{2014} DriveDock is ready to manage your drives and shares")
-            .wrap(true)
-            .xalign(0.0)
-            .selectable(true)
-            .hexpand(true)
-            .build();
-
-        status_box.append(&icon);
-        status_box.append(&label);
+        status_box.append(&status.icon);
+        status_box.append(&status.label);
+        status_box.append(&status.copy);
         group.add(&status_box);
 
-        (group.upcast(), StatusHandle { icon, label })
+        (group.upcast(), status)
     }
 
     /// Repopulate the local drive rows. Call it through its `Refresher`.
@@ -315,8 +367,11 @@ impl Window {
     ) {
         let mut network: Vec<gtk::Widget> = Vec::new();
         match network::scan_network_shares(typed).await {
-            Ok(shares) => {
-                for share in shares {
+            Ok(scan) => {
+                if !scan.problems.is_empty() {
+                    status.set_error(&scan.problems.join("\n"));
+                }
+                for share in scan.shares {
                     let item = Item::Share(share);
                     let row = Self::create_row(item, refresher.clone(), status.clone());
                     network.push(row.upcast());
@@ -387,11 +442,18 @@ impl Window {
             row.add_suffix(&Self::usage_bar(total, used));
         }
 
-        row.add_suffix(&Self::permanent_check(&item, &refresher, &status));
+        let chosen = chosen_options(&item.key());
+        row.add_suffix(&Self::permanent_check(&item, &refresher, &status, chosen.clone()));
 
         let state = item.state();
         if let State::Docked(dir) | State::System(dir) = &state {
             row.add_suffix(&Self::open_button(dir, status.clone()));
+        }
+
+        if let (Item::Share(share), State::Undocked) = (&item, &state) {
+            for check in share_option_checks(&share.protocol, &chosen) {
+                row.add_suffix(&check);
+            }
         }
 
         match state {
@@ -421,7 +483,7 @@ impl Window {
                 button.connect_clicked(move |button| {
                     let parent = button.root().and_downcast::<gtk::Window>();
                     let busy = claim_row(button, &refresher, &item.key());
-                    Self::dock_item(item.clone(), parent, status.clone(), busy);
+                    Self::dock_item(item.clone(), chosen.get(), parent, status.clone(), busy);
                 });
                 row.add_suffix(&button);
             }
@@ -471,6 +533,7 @@ impl Window {
         item: &Item,
         refresher: &Refresher,
         status: &StatusHandle,
+        chosen: Rc<Cell<network::ShareOptions>>,
     ) -> gtk::CheckButton {
         let check = gtk::CheckButton::builder()
             .tooltip_text("Permanently dock (mount automatically at boot)")
@@ -484,18 +547,19 @@ impl Window {
         let status = status.clone();
         connect_permanent_toggle(&check, move |check, revert| {
             let enable = check.is_active();
+            let options = chosen.get();
             let parent = check.root().and_downcast::<gtk::Window>();
             let item = item.clone();
             let status = status.clone();
             let busy = claim_row(check, &refresher, &item.key());
             glib::spawn_future_local(async move {
                 let _busy = busy;
-                let outcome = item.set_permanent(enable, parent.as_ref()).await;
+                let outcome = item.set_permanent(enable, parent.as_ref(), options).await;
                 if !matches!(outcome, Some(Ok(_))) {
                     revert();
                 }
                 if let Some(result) = outcome {
-                    status.report(result);
+                    status.report_dock(result);
                 }
             });
         });
@@ -518,6 +582,7 @@ impl Window {
     /// List a share typed by the user in `typed`, and dock it if it is not docked.
     fn connect_share(
         share: network::NetworkShare,
+        options: network::ShareOptions,
         typed: &RefCell<Vec<network::NetworkShare>>,
         refresher: &Refresher,
         parent: Option<gtk::Window>,
@@ -538,17 +603,23 @@ impl Window {
             status.set_ok(&format!("{} is already docked at {}", share.uri, dir.display()));
         } else if !refresher.is_busy(&key) {
             let busy = refresher.busy(&key);
-            Self::dock_item(Item::Share(share), parent, status.clone(), busy);
+            Self::dock_item(Item::Share(share), options, parent, status.clone(), busy);
         }
         // Lists the new row.
         refresher.now();
     }
 
     /// Dock `item`. `busy` is held until this ends.
-    fn dock_item(item: Item, parent: Option<gtk::Window>, status: StatusHandle, busy: Busy) {
+    fn dock_item(
+        item: Item,
+        options: network::ShareOptions,
+        parent: Option<gtk::Window>,
+        status: StatusHandle,
+        busy: Busy,
+    ) {
         glib::spawn_future_local(async move {
             let _busy = busy;
-            if let Some(result) = item.dock(parent.as_ref()).await {
+            if let Some(result) = item.dock(parent.as_ref(), options).await {
                 status.report(result);
             }
         });
@@ -564,6 +635,13 @@ impl Window {
 mod tests {
     use super::*;
     use crate::ui::item::fixtures::{drive, share};
+
+    #[test]
+    fn test_chosen_options_survive_a_row_rebuild() {
+        chosen_options("share:a").set(network::ShareOptions { read_only: true, as_me: false });
+        assert!(chosen_options("share:a").get().read_only);
+        assert!(!chosen_options("share:b").get().read_only);
+    }
 
     #[test]
     fn test_revert_does_not_run_the_opposite_operation() {
@@ -616,16 +694,32 @@ mod tests {
     }
 
     #[test]
+    fn test_copy_button_shows_only_for_a_snippet() {
+        crate::ui::gtk_test(|| {
+            let status = StatusHandle::new();
+            let done = |snippet: Option<&str>| {
+                Ok(DockResult { message: "msg".into(), snippet: snippet.map(String::from) })
+            };
+            assert!(!status.copy.is_visible());
+            status.report_dock(done(Some("fileSystems = {};")));
+            assert!(status.copy.is_visible());
+            assert_eq!(status.snippet.borrow().as_deref(), Some("fileSystems = {};"));
+            status.report_dock(done(None));
+            assert!(!status.copy.is_visible());
+            status.report_dock(done(Some("x")));
+            status.set_error("bad");
+            assert!(!status.copy.is_visible());
+        });
+    }
+
+    #[test]
     fn test_rows_offer_the_actions_their_state_allows() {
         const BOX: &str = "Permanently dock (mount automatically at boot)";
         const OPEN: &str = "Open in Files";
         crate::ui::gtk_test(|| {
             adw::init().unwrap();
             let refresher = Refresher::new(REFRESH_DELAY, |_| async {});
-            let status = StatusHandle {
-                icon: gtk::Image::new(),
-                label: gtk::Label::new(None),
-            };
+            let status = StatusHandle::new();
             let row = |item| offered(&Window::create_row(item, refresher.clone(), status.clone()));
             let tooltips = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
@@ -643,7 +737,15 @@ mod tests {
             );
             assert_eq!(
                 row(share(None, true)),
-                (tooltips(&[BOX, "Dock (mount) share"]), (true, true))
+                (
+                    tooltips(&[
+                        BOX,
+                        "Mount read-only",
+                        "Make the files belong to you (SMB only)",
+                        "Dock (mount) share"
+                    ]),
+                    (true, true)
+                )
             );
             assert_eq!(
                 row(share(Some("/mnt/media"), false)),

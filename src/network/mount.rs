@@ -11,22 +11,83 @@ use anyhow::{anyhow, Context, Result};
 use libadwaita as adw;
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::future::Future;
 use std::path::PathBuf;
 
 use crate::dock::{self, DockResult};
 use crate::mount_table::read_proc_mounts;
+use crate::network::keyring::Entered;
 use crate::network::discover::{mount_source_from_uri, network_mount_point, NetworkShare};
 use crate::share_name::{name_hash, slugify, same_source, source_using_slug};
 
 /// Credentials collected from the user for a share that requires authentication.
 /// Plain Rust strings - not tied to a `gio::MountOperation` signal (GVfs is no
 /// longer performing the mount).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
     pub domain: String,
+}
+
+/// What the user chose for how a share is mounted: two checkboxes, no free text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareOptions {
+    /// Mount read-only (`ro`).
+    pub read_only: bool,
+    /// Make the files belong to the current user (`uid=`/`gid=`). CIFS only: NFS takes
+    /// ownership from the server.
+    pub as_me: bool,
+}
+
+impl ShareOptions {
+    /// Whether "as my user" means anything for `fs_type`.
+    pub fn offers_as_me(fs_type: &str) -> bool {
+        fs_type == "cifs"
+    }
+
+    /// The `-o` string for the helper's `options` field.
+    pub fn mount_options(self, fs_type: &str, uid: u32, gid: u32) -> String {
+        let mut opts = Vec::new();
+        if self.read_only {
+            opts.push("ro".to_string());
+        }
+        if self.as_me && Self::offers_as_me(fs_type) {
+            opts.push(format!("uid={uid}"));
+            opts.push(format!("gid={gid}"));
+        }
+        opts.join(",")
+    }
+
+    /// The options `mount_point` is mounted with in `proc_mounts`, as far as they are
+    /// these two. Used to keep them when a docked share is made permanent.
+    pub fn from_proc_mounts(proc_mounts: &str, mount_point: &str, uid: u32) -> Self {
+        let options = proc_mounts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let (dir, options) = (fields.nth(1)?, fields.nth(1)?);
+                (dir == mount_point).then_some(options)
+            })
+            .last()
+            .unwrap_or_default();
+        let has = |wanted: &str| options.split(',').any(|o| o == wanted);
+        Self {
+            read_only: has("ro"),
+            as_me: has(&format!("uid={uid}")),
+        }
+    }
+
+    /// The options of `mount_point` as mounted now, or none if it cannot be read.
+    fn of_mounted(mount_point: &str) -> Result<Self> {
+        let proc_mounts = read_proc_mounts().context("failed to read /proc/mounts")?;
+        Ok(Self::from_proc_mounts(&proc_mounts, mount_point, current_ids().0))
+    }
+}
+
+/// The real user and group ids of this process.
+fn current_ids() -> (u32, u32) {
+    // SAFETY: getuid and getgid take no arguments and cannot fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
 }
 
 #[derive(Serialize)]
@@ -212,8 +273,8 @@ fn helper_path() -> Result<PathBuf> {
 }
 
 /// Run `argv`, feed it `stdin`, and wait for it to exit. Returns the exit code
-/// (`None` if killed by a signal) and stderr.
-async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<u8>)> {
+/// (`None` if killed by a signal), stdout and stderr.
+async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
     let child = gio::Subprocess::newv(
         argv,
         gio::SubprocessFlags::STDIN_PIPE
@@ -221,12 +282,27 @@ async fn run_piped(argv: &[&OsStr], stdin: Vec<u8>) -> Result<(Option<i32>, Vec<
             | gio::SubprocessFlags::STDERR_PIPE,
     )?;
 
-    let (_stdout, stderr) = child
+    let (stdout, stderr) = child
         .communicate_future(Some(&glib::Bytes::from_owned(stdin)))
         .await?;
 
     let code = child.has_exited().then(|| child.exit_status());
-    Ok((code, stderr.map(|b| b.to_vec()).unwrap_or_default()))
+    Ok((
+        code,
+        stdout.map(|b| b.to_vec()).unwrap_or_default(),
+        stderr.map(|b| b.to_vec()).unwrap_or_default(),
+    ))
+}
+
+/// Join a failed command's stderr and stdout (each trimmed, empty ones dropped)
+/// into one message; some tools write their diagnostics to stdout.
+fn failure_output(stdout: &[u8], stderr: &[u8]) -> String {
+    [stderr, stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Spawn `pkexec <helper> <subcommand>`, write `request` as JSON to its stdin, and
@@ -240,14 +316,14 @@ async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> 
         helper.as_os_str(),
         OsStr::new(subcommand),
     ];
-    let (code, stderr) = run_piped(&argv, payload)
+    let (code, stdout, stderr) = run_piped(&argv, payload)
         .await
         .with_context(|| format!("failed to run pkexec {}", helper.display()))?;
 
     if code != Some(0) {
         return Err(anyhow!(
             "drivedock-mount-helper {subcommand} failed (exit {code:?}): {}",
-            String::from_utf8_lossy(&stderr).trim()
+            failure_output(&stdout, &stderr)
         ));
     }
 
@@ -256,7 +332,11 @@ async fn run_helper(subcommand: &str, request: &MountRequest<'_>) -> Result<()> 
 
 /// Mount a network share as a real kernel `cifs`/`nfs` mount at `/mnt/<slug>`, via
 /// the privileged helper.
-pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Result<()> {
+pub async fn mount_share(
+    share: &NetworkShare,
+    creds: Option<Credentials>,
+    chosen: ShareOptions,
+) -> Result<()> {
     let fs_type = require_fs_type(share, "docked system-wide")?;
     let source = mount_source_from_uri(&share.uri)
         .ok_or_else(|| anyhow!("could not determine a mount source for {}", share.uri))?;
@@ -264,13 +344,15 @@ pub async fn mount_share(share: &NetworkShare, creds: Option<Credentials>) -> Re
     let mount_point = mount_point_for_slug(&slug);
 
     tracing::info!("Mounting network share {} at {mount_point}", share.uri);
+    let (uid, gid) = current_ids();
+    let options = chosen.mount_options(fs_type, uid, gid);
 
     let request = MountRequest {
         share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
-        options: "",
+        options: &options,
         username: creds.as_ref().map(|c| c.username.as_str()),
         password: creds.as_ref().map(|c| c.password.as_str()),
         domain: creds.as_ref().map(|c| c.domain.as_str()),
@@ -319,6 +401,7 @@ pub async fn set_persistent(
     share: &NetworkShare,
     creds: Option<Credentials>,
     enable: bool,
+    chosen: ShareOptions,
 ) -> Result<DockResult> {
     let fs_type = require_fs_type(share, "permanently docked")?;
     let source = mount_source_from_uri(&share.uri)
@@ -326,12 +409,21 @@ pub async fn set_persistent(
     let slug = share_slug(share)?;
     let mount_point = mount_point_for_slug(&slug);
 
+    // A docked share keeps the options it is mounted with; an undocked one takes the
+    // ones chosen.
+    let chosen = match &share.mount_point {
+        Some(dir) => ShareOptions::of_mounted(&dir.display().to_string())?,
+        None => chosen,
+    };
+    let (uid, gid) = current_ids();
+    let options = chosen.mount_options(fs_type, uid, gid);
+    let creds_given = creds.is_some();
     let request = MountRequest {
         share_name: &slug,
         fs_type,
         source: &source,
         mount_point: &mount_point,
-        options: "",
+        options: &options,
         username: creds.as_ref().map(|c| c.username.as_str()),
         password: creds.as_ref().map(|c| c.password.as_str()),
         domain: creds.as_ref().map(|c| c.domain.as_str()),
@@ -339,34 +431,25 @@ pub async fn set_persistent(
 
     run_helper(if enable { "persist" } else { "unpersist" }, &request).await?;
 
-    let message = dock::status_message(dock::detect_os(), enable, &mount_point, || {
-        let credentials_path = format!("/etc/drivedock/credentials/{slug}.cred");
+    let result = dock::status_message(dock::detect_os(), enable, &mount_point, || {
+        // Only a share mounted with credentials has a file; NFS gets none.
+        let credentials_path =
+            creds_given.then(|| format!("/etc/drivedock/credentials/{slug}.cred"));
         dock::nixos::network_config_snippet_message(
             &mount_point,
             &source,
             fs_type,
-            &credentials_path,
+            credentials_path.as_deref(),
+            &options,
         )
     });
 
-    Ok(DockResult { message })
+    Ok(result)
 }
 
 /// The user dismissed the credentials dialog, so the operation must not run.
 #[derive(Debug)]
 pub struct Cancelled;
-
-/// The credentials to run an operation on a share with. `ask` is awaited only when
-/// they are `needed`; `Ok(None)` means they are not.
-pub async fn credentials_for(
-    needed: bool,
-    ask: impl Future<Output = Result<Credentials, Cancelled>>,
-) -> Result<Option<Credentials>, Cancelled> {
-    if !needed {
-        return Ok(None);
-    }
-    ask.await.map(Some)
-}
 
 /// Present a minimal credential-collection dialog (username/domain/password) and
 /// asynchronously return what the user entered.
@@ -377,11 +460,11 @@ pub async fn credentials_for(
 /// helper (not GVfs) performs the actual mount.
 pub async fn collect_credentials(
     parent: Option<&gtk::Window>,
-) -> Result<Credentials, Cancelled> {
+) -> Result<Entered, Cancelled> {
     use adw::prelude::*;
     use futures::channel::oneshot;
 
-    let (tx, rx) = oneshot::channel::<Option<Credentials>>();
+    let (tx, rx) = oneshot::channel::<Option<Entered>>();
     let tx = std::cell::RefCell::new(Some(tx));
 
     let dialog = adw::AlertDialog::builder()
@@ -401,6 +484,12 @@ pub async fn collect_credentials(
     content_box.append(&username_row);
     content_box.append(&domain_row);
     content_box.append(&password_row);
+    // Off unless the user turns it on: nothing is saved silently.
+    let remember_row = adw::SwitchRow::builder()
+        .title("Remember in keyring")
+        .subtitle("Skip this dialog next time")
+        .build();
+    content_box.append(&remember_row);
 
     dialog.set_extra_child(Some(&content_box));
     dialog.add_response("cancel", "Cancel");
@@ -411,13 +500,17 @@ pub async fn collect_credentials(
     let username_row_c = username_row.clone();
     let domain_row_c = domain_row.clone();
     let password_row_c = password_row.clone();
+    let remember_row_c = remember_row.clone();
 
     dialog.connect_response(None, move |dialog, response| {
         let result = if response == "connect" {
-            Some(Credentials {
-                username: username_row_c.text().to_string(),
-                domain: domain_row_c.text().to_string(),
-                password: password_row_c.text().to_string(),
+            Some(Entered {
+                credentials: Credentials {
+                    username: username_row_c.text().to_string(),
+                    domain: domain_row_c.text().to_string(),
+                    password: password_row_c.text().to_string(),
+                },
+                remember: remember_row_c.is_active(),
             })
         } else {
             None
@@ -449,6 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn test_share_options_map_to_mount_options() {
+        let opts = |read_only, as_me, fs| ShareOptions { read_only, as_me }.mount_options(fs, 1000, 100);
+        assert_eq!(opts(false, false, "cifs"), "");
+        assert_eq!(opts(true, false, "cifs"), "ro");
+        assert_eq!(opts(false, true, "cifs"), "uid=1000,gid=100");
+        assert_eq!(opts(true, true, "cifs"), "ro,uid=1000,gid=100");
+        // NFS rejects uid=/gid=.
+        assert_eq!(opts(true, true, "nfs"), "ro");
+        assert_eq!(opts(false, true, "nfs"), "");
+    }
+
+    #[test]
+    fn test_share_options_are_read_back_from_proc_mounts() {
+        let mounts = "//nas/a /mnt/a cifs ro,relatime,uid=1000,gid=100 0 0\n\
+                      //nas/b /mnt/b cifs rw,relatime,uid=0,gid=0 0 0\n";
+        let read = |dir| ShareOptions::from_proc_mounts(mounts, dir, 1000);
+        assert_eq!(read("/mnt/a"), ShareOptions { read_only: true, as_me: true });
+        assert_eq!(read("/mnt/b"), ShareOptions::default());
+        assert_eq!(read("/mnt/none"), ShareOptions::default());
+    }
+
+    #[test]
     fn test_run_piped_keeps_main_loop_running() {
         let context = glib::MainContext::new();
         let ticked = Rc::new(Cell::new(false));
@@ -468,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_run_piped_feeds_stdin_and_reports_failure() {
-        let (code, stderr) = glib::MainContext::new()
+        let (code, _, stderr) = glib::MainContext::new()
             .block_on(run_piped(&sh("cat >&2; exit 3"), b"request".to_vec()))
             .unwrap();
 
@@ -477,27 +592,30 @@ mod tests {
     }
 
     #[test]
+    fn test_run_piped_captures_stdout() {
+        let (_, stdout, stderr) = glib::MainContext::new()
+            .block_on(run_piped(&sh("echo out; echo err >&2; exit 1"), Vec::new()))
+            .unwrap();
+
+        assert_eq!(stdout, b"out\n");
+        assert_eq!(stderr, b"err\n");
+    }
+
+    #[test]
+    fn test_failure_output_joins_stderr_and_stdout() {
+        assert_eq!(failure_output(b"out\n", b"err\n"), "err\nout");
+        assert_eq!(failure_output(b"out\n", b""), "out");
+        assert_eq!(failure_output(b"", b" err "), "err");
+        assert_eq!(failure_output(b"", b""), "");
+    }
+
+    #[test]
     fn test_run_piped_reports_no_exit_code_when_signalled() {
-        let (code, _) = glib::MainContext::new()
+        let (code, _, _) = glib::MainContext::new()
             .block_on(run_piped(&sh("kill -KILL $$"), Vec::new()))
             .unwrap();
 
         assert_eq!(code, None);
-    }
-
-    #[test]
-    fn test_cancelling_the_credentials_dialog_is_not_a_guest_mount() {
-        let for_answer = |needed, answer: Result<Credentials, Cancelled>| {
-            glib::MainContext::new().block_on(credentials_for(needed, async { answer }))
-        };
-        let entered = Credentials {
-            username: "ana".to_string(),
-            ..Default::default()
-        };
-
-        assert!(matches!(for_answer(true, Err(Cancelled)), Err(Cancelled)));
-        assert!(matches!(for_answer(true, Ok(entered)), Ok(Some(c)) if c.username == "ana"));
-        assert!(matches!(for_answer(false, Err(Cancelled)), Ok(None)), "never asked");
     }
 
     #[test]

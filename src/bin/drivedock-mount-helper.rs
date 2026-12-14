@@ -41,7 +41,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,6 +113,11 @@ fn run() -> Result<(), String> {
         return Err("share_name is empty".to_string());
     }
     validate_request(&request)?;
+    if subcommand != "unmount" {
+        // An unmount may name a share docked under another name (see
+        // `mount_point_credentials`); every other subcommand derives files from the slug.
+        check_mount_point_matches_slug(&request.mount_point, &slug)?;
+    }
     let _operation = lock_exclusive(Path::new(OPERATION_LOCK_PATH))?;
 
     if matches!(subcommand.as_str(), "mount" | "persist") {
@@ -228,11 +233,22 @@ fn mount_share(request: &Request, cred_path: Option<&Path>, write: bool) -> Resu
         return Err(format!(
             "mount failed (exit {:?}): {}",
             output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            failure_output(&output)
         ));
     }
 
     Ok(())
+}
+
+/// A failed command's stderr and stdout (each trimmed, empty ones dropped),
+/// joined; some tools write their diagnostics to stdout.
+fn failure_output(output: &std::process::Output) -> String {
+    [&output.stderr, &output.stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn credentials_path(slug: &str) -> PathBuf {
@@ -340,7 +356,7 @@ fn unmount_share(request: &Request) -> Result<(), String> {
         return Err(format!(
             "umount failed (exit {:?}): {}",
             output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            failure_output(&output)
         ));
     }
     Ok(())
@@ -390,7 +406,13 @@ fn cmd_unpersist(_request: &Request, slug: &str) -> Result<(), String> {
 }
 
 /// Run `transform` over `/etc/fstab` and replace the file with the result.
+///
+/// A symlinked `/etc/fstab` (NixOS: into the read-only `/etc/static`) is left alone:
+/// replacing it would drop the link, and the next activation restores the generated file.
 fn with_locked_fstab(transform: impl FnOnce(&str) -> String) -> Result<(), String> {
+    if is_symlink(Path::new(FSTAB_PATH)) {
+        return Ok(());
+    }
     rewrite_locked(Path::new(FSTAB_PATH), Path::new(FSTAB_LOCK_PATH), transform)
 }
 
@@ -432,6 +454,10 @@ fn lock_exclusive(lock_path: &Path) -> Result<fs::File, String> {
     }
 }
 
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn rewrite_locked(
     path: &Path,
     lock_path: &Path,
@@ -440,12 +466,23 @@ fn rewrite_locked(
     let shown = path.display();
     let _lock = lock_exclusive(lock_path)?;
 
+    if is_symlink(path) {
+        return Err(format!("{shown} is a symlink; refusing to replace it"));
+    }
     let contents = read_or_empty(path)?;
     let updated = transform(&contents);
+
+    // The new file keeps the old file's mode, not the caller's umask (0644 if none).
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o7777,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(format!("failed to stat {shown}: {e}")),
+    };
 
     let tmp_path = format!("{shown}.drivedock.tmp");
     fs::File::create(&tmp_path)
         .and_then(|mut tmp| {
+            tmp.set_permissions(fs::Permissions::from_mode(mode))?;
             tmp.write_all(updated.as_bytes())?;
             tmp.sync_all()
         })
@@ -493,6 +530,17 @@ fn validate_request(request: &Request) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Require `mount_point` to be `/mnt/<slug>`, so the mount directory, credentials file
+/// and fstab tag all name the same share.
+fn check_mount_point_matches_slug(mount_point: &str, slug: &str) -> Result<(), String> {
+    let expected = format!("{MOUNT_BASE}/{slug}");
+    if mount_point == expected {
+        Ok(())
+    } else {
+        Err(format!("mount_point must be {expected} for this share_name, not {mount_point}"))
+    }
 }
 
 /// Refuse a request whose slug, mount point or fstab tag another source already uses:
@@ -752,6 +800,25 @@ fn strip_tagged_line(fstab_contents: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mount_point_must_match_slug() {
+        assert!(check_mount_point_matches_slug("/mnt/media", "media").is_ok());
+        assert!(check_mount_point_matches_slug("/mnt/other", "media").is_err());
+        assert!(check_mount_point_matches_slug("/mnt/Media", "media").is_err());
+    }
+
+    #[test]
+    fn test_failure_output_joins_stderr_and_stdout() {
+        let out = |stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: Default::default(),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert_eq!(failure_output(&out(b"out\n", b"err\n")), "err\nout");
+        assert_eq!(failure_output(&out(b"out\n", b"")), "out");
+        assert_eq!(failure_output(&out(b"", b"")), "");
+    }
 
     #[test]
     fn test_validate_mount_point_accepts_direct_child() {
@@ -1312,6 +1379,34 @@ mod tests {
         rewrite_locked(&fstab, &lock, |old| format!("{old}line\n")).unwrap();
 
         assert_eq!(fs::read_to_string(&fstab).unwrap(), "line\n");
+        assert_eq!(fs::metadata(&fstab).unwrap().permissions().mode() & 0o7777, 0o644);
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_rewrite_keeps_the_existing_mode() {
+        let (fstab, lock) = fstab_fixture("mode");
+        fs::write(&fstab, "old\n").unwrap();
+        fs::set_permissions(&fstab, fs::Permissions::from_mode(0o640)).unwrap();
+
+        rewrite_locked(&fstab, &lock, |old| format!("{old}new\n")).unwrap();
+
+        assert_eq!(fs::metadata(&fstab).unwrap().permissions().mode() & 0o7777, 0o640);
+        fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_rewrite_refuses_a_symlink() {
+        let (fstab, lock) = fstab_fixture("symlink");
+        let target = fstab.with_file_name("static-fstab");
+        fs::write(&target, "generated\n").unwrap();
+        std::os::unix::fs::symlink(&target, &fstab).unwrap();
+
+        let result = rewrite_locked(&fstab, &lock, |old| format!("{old}new\n"));
+
+        assert!(result.is_err());
+        assert!(is_symlink(&fstab));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "generated\n");
         fs::remove_dir_all(fstab.parent().unwrap()).unwrap();
     }
 }

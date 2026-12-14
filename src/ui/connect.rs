@@ -3,14 +3,49 @@
 use adw::prelude::*;
 use libadwaita as adw;
 
-use crate::network::{self, NetworkShare};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::network::{self, NetworkShare, ShareOptions};
 
 const PROMPT: &str = "Enter the address of an SMB or NFS share.";
 
-/// A dialog that calls `on_connect` with the share at the address typed into it, and the
-/// row the address is typed into.
+const READ_ONLY_TIP: &str = "Mount read-only";
+const AS_ME_TIP: &str = "Make the files belong to you (SMB only)";
+
+/// The "Read-only" and "As my user" boxes, each writing its choice into `chosen`.
+/// "As my user" is left out for a protocol other than SMB, which has no use for it.
+pub fn share_option_checks(
+    protocol: &str,
+    chosen: &Rc<Cell<ShareOptions>>,
+) -> Vec<gtk::CheckButton> {
+    let check = |label: &str, tooltip: &str, set: fn(&mut ShareOptions, bool),
+                 initial: fn(ShareOptions) -> bool| {
+        let check = gtk::CheckButton::builder()
+            .label(label)
+            .active(initial(chosen.get()))
+            .tooltip_text(tooltip)
+            .valign(gtk::Align::Center)
+            .build();
+        let chosen = chosen.clone();
+        check.connect_toggled(move |check| {
+            let mut options = chosen.get();
+            set(&mut options, check.is_active());
+            chosen.set(options);
+        });
+        check
+    };
+    let mut checks = vec![check("Read-only", READ_ONLY_TIP, |o, v| o.read_only = v, |o| o.read_only)];
+    if ShareOptions::offers_as_me(if protocol == "SMB" { "cifs" } else { "" }) {
+        checks.push(check("As my user", AS_ME_TIP, |o, v| o.as_me = v, |o| o.as_me));
+    }
+    checks
+}
+
+/// A dialog that calls `on_connect` with the share at the address typed into it and the
+/// options ticked, and the row the address is typed into.
 pub fn address_dialog(
-    on_connect: impl Fn(NetworkShare) + 'static,
+    on_connect: impl Fn(NetworkShare, ShareOptions) + 'static,
 ) -> (adw::AlertDialog, adw::EntryRow) {
     let dialog = adw::AlertDialog::builder()
         .heading("Connect to Share")
@@ -27,7 +62,18 @@ pub fn address_dialog(
         .css_classes(vec!["boxed-list".to_string()])
         .build();
     list.append(&entry);
-    dialog.set_extra_child(Some(&list));
+    let chosen = Rc::new(Cell::new(ShareOptions::default()));
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .build();
+    content.append(&list);
+    // Both are offered: which applies depends on the address typed, and "as my user"
+    // is ignored for NFS.
+    for check in share_option_checks("SMB", &chosen) {
+        content.append(&check);
+    }
+    dialog.set_extra_child(Some(&content));
 
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("connect", "Connect");
@@ -56,7 +102,7 @@ pub fn address_dialog(
             return;
         }
         if let Ok(share) = network::share_from_address(&typed.text()) {
-            on_connect(share);
+            on_connect(share, chosen.get());
         }
     });
 
@@ -76,7 +122,7 @@ mod tests {
             let chosen = Rc::new(RefCell::new(Vec::new()));
             let recorded = chosen.clone();
             let (dialog, entry) =
-                address_dialog(move |share| recorded.borrow_mut().push(share.uri));
+                address_dialog(move |share, _| recorded.borrow_mut().push(share.uri));
 
             assert!(!dialog.is_response_enabled("connect"));
             entry.set_text("ftp://nas/media");
