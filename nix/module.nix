@@ -5,7 +5,7 @@ let
   cfg = config.programs.drivedock;
   package = self.packages.${pkgs.system}.default;
 
-  # Never declared as a share: DriveDock itself refuses to unmount these.
+  # Never declared as a share. Mirrors the critical mounts the Rust side refuses to unmount.
   criticalMounts = [ "/" "/boot" "/usr" "/var" "/home" "/nix" "/nix/store" ];
 
   shareType = lib.types.submodule ({ name, config, ... }: {
@@ -46,8 +46,13 @@ let
 
   assertionsFor = name: share: [
     {
-      assertion = lib.hasPrefix "/" share.mountPoint && !(builtins.elem (lib.removeSuffix "/" share.mountPoint) criticalMounts) && share.mountPoint != "/";
-      message = "programs.drivedock.shares.${name}.mountPoint must be an absolute path and not a critical system mount (${lib.concatStringsSep ", " criticalMounts}).";
+      # "/" is checked apart: removeSuffix turns it into "", which is not in the list.
+      assertion =
+        lib.hasPrefix "/" share.mountPoint
+        && !(lib.hasInfix ".." share.mountPoint)
+        && share.mountPoint != "/"
+        && !(builtins.elem (lib.removeSuffix "/" share.mountPoint) criticalMounts);
+      message = "programs.drivedock.shares.${name}.mountPoint must be an absolute path without `..` and not a critical system mount (${lib.concatStringsSep ", " criticalMounts}).";
     }
     {
       assertion = share.credentialsFile == null || share.fsType == "cifs";
@@ -58,6 +63,8 @@ let
       message = "programs.drivedock.shares.${name}.credentialsFile must not be in the Nix store (it is world-readable).";
     }
   ];
+
+  mountPoints = map (share: share.mountPoint) (lib.attrValues cfg.shares);
 
   fileSystemFor = share: {
     ${share.mountPoint} = {
@@ -119,7 +126,12 @@ in
     # through UDisks2.
     security.polkit.enable = lib.mkDefault true;
 
-    assertions = lib.concatLists (lib.mapAttrsToList assertionsFor cfg.shares);
+    assertions =
+      lib.concatLists (lib.mapAttrsToList assertionsFor cfg.shares)
+      ++ [{
+        assertion = lib.unique mountPoints == mountPoints;
+        message = "programs.drivedock.shares: two shares use the same mountPoint (${lib.concatStringsSep ", " mountPoints}).";
+      }];
     fileSystems = lib.mkMerge (map fileSystemFor (lib.attrValues cfg.shares));
   };
 }

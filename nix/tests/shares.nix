@@ -42,4 +42,9 @@ assert builtins.length (failed { a = { device = "x:/y"; fsType = "nfs"; mountPoi
 assert builtins.length (failed { a = { device = "x:/y"; fsType = "nfs"; mountPoint = "rel"; }; }) == 1;
 assert builtins.length (failed { a = { device = "x:/y"; fsType = "nfs"; credentialsFile = "/etc/c"; }; }) == 1;
 assert builtins.length (failed { a = { device = "//x/y"; fsType = "cifs"; credentialsFile = "${pkgs.hello}/c"; }; }) == 1;
+assert builtins.length (failed { a = { device = "x:/y"; fsType = "nfs"; mountPoint = "/mnt/../home"; }; }) == 1;
+assert builtins.length (failed {
+  a = { device = "x:/y"; fsType = "nfs"; mountPoint = "/mnt/s"; };
+  b = { device = "x:/z"; fsType = "nfs"; mountPoint = "/mnt/s"; };
+}) == 1;
 true

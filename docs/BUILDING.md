@@ -114,7 +114,7 @@ src/
 nix/
 ├── package.nix        # buildRustPackage derivation (installs drivedock-mount-helper
 │                        # to $out/libexec/drivedock/, plus the Polkit .policy action)
-├── module.nix          # NixOS module (programs.drivedock.enable)
+├── module.nix          # NixOS module (programs.drivedock.enable, .shares)
 └── shell.nix            # Dev shell
 ```
 
