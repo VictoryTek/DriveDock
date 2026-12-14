@@ -85,6 +85,8 @@ struct StatusHandle {
     /// Copies `snippet`; shown only while the message carries one.
     copy: gtk::Button,
     snippet: Rc<RefCell<Option<String>>>,
+    /// Operations started with `working` and not yet `done`.
+    running: Rc<Cell<usize>>,
 }
 
 impl StatusHandle {
@@ -102,6 +104,7 @@ impl StatusHandle {
             label: gtk::Label::new(None),
             copy,
             snippet: Rc::default(),
+            running: Rc::default(),
         };
         let snippet = handle.snippet.clone();
         handle.copy.connect_clicked(move |button| {
@@ -114,16 +117,27 @@ impl StatusHandle {
 
     /// Show `message` with a spinner until the next message replaces it.
     fn working(&self, message: &str) {
+        self.running.set(self.running.get() + 1);
         self.show("emblem-ok-symbolic", message, None);
         self.icon.set_visible(false);
         self.spinner.set_visible(true);
         self.spinner.start();
     }
 
+    /// An operation started with `working` has ended; call before reporting its result.
+    fn done(&self) {
+        self.running.set(self.running.get().saturating_sub(1));
+    }
+
     fn show(&self, icon: &str, message: &str, snippet: Option<String>) {
-        self.spinner.stop();
-        self.spinner.set_visible(false);
-        self.icon.set_visible(true);
+        let working = self.running.get() > 0;
+        self.spinner.set_visible(working);
+        self.icon.set_visible(!working);
+        if working {
+            self.spinner.start();
+        } else {
+            self.spinner.stop();
+        }
         self.icon.set_icon_name(Some(icon));
         self.label.set_label(message);
         self.copy.set_visible(snippet.is_some());
@@ -483,7 +497,9 @@ impl Window {
                     status.working(&format!("Undocking {}\u{2026}", item.title()));
                     glib::spawn_future_local(async move {
                         let _busy = busy;
-                        status.report(item.undock(&dir).await);
+                        let result = item.undock(&dir).await;
+                        status.done();
+                        status.report(result);
                     });
                 });
                 row.add_suffix(&button);
@@ -576,6 +592,7 @@ impl Window {
             glib::spawn_future_local(async move {
                 let _busy = busy;
                 let outcome = item.set_permanent(enable, parent.as_ref(), options).await;
+                status.done();
                 if outcome.is_none() {
                     status.set_ok("Cancelled");
                 }
@@ -644,7 +661,9 @@ impl Window {
         status.working(&format!("Docking {}\u{2026}", item.title()));
         glib::spawn_future_local(async move {
             let _busy = busy;
-            match item.dock(parent.as_ref(), options).await {
+            let outcome = item.dock(parent.as_ref(), options).await;
+            status.done();
+            match outcome {
                 Some(result) => status.report(result),
                 None => status.set_ok("Cancelled"),
             }
@@ -728,6 +747,11 @@ mod tests {
             assert!(status.spinner.is_visible() && status.spinner.is_spinning());
             assert!(!status.icon.is_visible());
             assert_eq!(status.label.label(), "Docking x\u{2026}");
+            status.working("second");
+            status.done();
+            status.set_error("bad");
+            assert!(status.spinner.is_visible(), "one operation still runs");
+            status.done();
             status.set_error("bad");
             assert!(!status.spinner.is_visible() && !status.spinner.is_spinning());
             assert!(status.icon.is_visible());
